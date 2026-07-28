@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """
 PDF Rotator Gallery – manually select files to rotate, then export.
+Recursively finds PDFs in all subfolders of FOLDER.
+When exporting, ALL files are copied to OUTPUT_FOLDER, but only selected ones are rotated.
 Usage: python pdf_rotator_gallery.py
 """
 
@@ -16,8 +18,8 @@ from PIL import Image
 from PyPDF2 import PdfReader, PdfWriter
 
 # ========== CONFIGURATION ==========
-FOLDER = "rotate"        # folder containing original PDFs
-OUTPUT_FOLDER = "rotated" # folder for rotated copies
+FOLDER = r"sortiranje_pdf"                 # folder containing original PDFs (can contain subfolders)
+OUTPUT_FOLDER = "rotated"       # folder for output copies (same subfolder structure)
 PORT = 5000
 # ===================================
 
@@ -55,29 +57,26 @@ def gallery():
     if not folder.is_dir():
         return f"Error: Folder '{FOLDER}' does not exist.", 500
 
-    pdf_files = sorted(folder.glob("*.pdf"))
+    # Rekurzivno prikupljanje svih PDF-ova
+    pdf_files = sorted(folder.rglob("*.pdf"))
     if not pdf_files:
-        return f"No PDF files found in '{FOLDER}'.", 500
+        return f"No PDF files found in '{FOLDER}' (including subfolders).", 500
 
     cards = []
     for pdf in pdf_files:
+        rel = pdf.relative_to(folder)
+        rel_str = rel.as_posix()
         thumb = get_thumbnail_base64(pdf)
-        if thumb:
-            cards.append({
-                'name': pdf.name,
-                'thumb': thumb
-            })
-        else:
-            cards.append({
-                'name': pdf.name,
-                'thumb': None
-            })
+        cards.append({
+            'name': rel_str,
+            'thumb': thumb
+        })
 
     html_template = """
     <!DOCTYPE html>
     <html>
     <head>
-        <title>PDF Rotator Gallery</title>
+        <title>PDF Rotator Gallery (recursive)</title>
         <style>
             body { font-family: Arial, sans-serif; margin: 20px; background: #f5f5f5; }
             h1 { color: #333; }
@@ -94,12 +93,12 @@ def gallery():
         </style>
     </head>
     <body>
-        <h1>PDF Rotator Gallery</h1>
-        <p>Click on a PDF to mark it for rotation (red border). Use the buttons below to rotate all or export.</p>
+        <h1>PDF Rotator Gallery (recursive)</h1>
+        <p>Click on a PDF to mark it for rotation (red border). Use the buttons below to select all or clear. Export will copy ALL files, rotating only selected ones.</p>
         <div class="toolbar">
             <button id="rotateAllBtn" class="primary">Rotate all</button>
             <button id="clearAllBtn">Clear all</button>
-            <button id="exportBtn" class="danger">Export rotated</button>
+            <button id="exportBtn" class="danger">Export all (selected rotated)</button>
         </div>
         <div class="gallery" id="gallery">
             {% for card in cards %}
@@ -157,12 +156,8 @@ def gallery():
             });
 
             document.getElementById('exportBtn').addEventListener('click', async () => {
-                if (selected.size === 0) {
-                    alert('No files selected.');
-                    return;
-                }
                 const fileList = Array.from(selected);
-                statusDiv.innerText = 'Exporting... please wait.';
+                statusDiv.innerText = 'Exporting all files... please wait.';
                 try {
                     const response = await fetch('/export', {
                         method: 'POST',
@@ -171,8 +166,8 @@ def gallery():
                     });
                     const result = await response.json();
                     if (result.success) {
-                        statusDiv.innerText = `Exported ${result.count} files to '{{ output_folder }}' folder.`;
-                        alert(`Success! Rotated ${result.count} files saved to '{{ output_folder }}'.`);
+                        statusDiv.innerText = `Exported ${result.total} files (${result.rotated} rotated) to '{{ output_folder }}'.`;
+                        alert(`Success! Exported ${result.total} files to '{{ output_folder }}'.\nRotated: ${result.rotated}\nCopied unchanged: ${result.copied}`);
                     } else {
                         statusDiv.innerText = 'Export failed: ' + result.error;
                         alert('Export failed: ' + result.error);
@@ -190,42 +185,73 @@ def gallery():
 
 @app.route('/export', methods=['POST'])
 def export():
-    """Rotate selected files and save to OUTPUT_FOLDER."""
+    """Copy ALL PDFs to OUTPUT_FOLDER preserving structure. Rotate selected ones; copy others unchanged."""
     data = request.get_json()
-    files_to_rotate = data.get('files', [])
-    if not files_to_rotate:
-        return jsonify({'success': False, 'error': 'No files selected'}), 400
+    files_to_rotate = set(data.get('files', []))  # relative paths of selected files
 
     input_dir = Path(FOLDER)
     output_dir = Path(OUTPUT_FOLDER)
     output_dir.mkdir(parents=True, exist_ok=True)
 
+    # Pronađi sve PDF-ove (rekurzivno)
+    all_pdfs = list(input_dir.rglob("*.pdf"))
+    if not all_pdfs:
+        return jsonify({'success': False, 'error': 'No PDF files found'}), 400
+
     rotated_count = 0
+    copied_count = 0
     errors = []
-    for fname in files_to_rotate:
-        src = input_dir / fname
-        if not src.is_file():
-            errors.append(f"{fname} not found")
-            continue
-        dst = output_dir / fname
-        try:
-            rotate_pdf_file(src, dst)
-            rotated_count += 1
-        except Exception as e:
-            errors.append(f"{fname}: {str(e)}")
+
+    for src in all_pdfs:
+        rel_path = src.relative_to(input_dir)
+        rel_str = rel_path.as_posix()
+        dst = output_dir / rel_path
+        dst.parent.mkdir(parents=True, exist_ok=True)
+
+        if rel_str in files_to_rotate:
+            # Rotiraj
+            try:
+                rotate_pdf_file(src, dst)
+                rotated_count += 1
+            except Exception as e:
+                errors.append(f"Rotation failed for {rel_str}: {str(e)}")
+                # ako rotacija ne uspije, ipak kopiraj nepromijenjeno (fallback)
+                try:
+                    shutil.copy2(src, dst)
+                    copied_count += 1
+                except Exception as e2:
+                    errors.append(f"Copy fallback failed for {rel_str}: {str(e2)}")
+        else:
+            # Samo kopiraj
+            try:
+                import shutil
+                shutil.copy2(src, dst)
+                copied_count += 1
+            except Exception as e:
+                errors.append(f"Copy failed for {rel_str}: {str(e)}")
 
     if errors:
-        return jsonify({'success': False, 'error': '; '.join(errors)}), 500
-    return jsonify({'success': True, 'count': rotated_count})
+        return jsonify({
+            'success': False,
+            'error': '; '.join(errors[:5]) + ('...' if len(errors) > 5 else ''),
+            'total': len(all_pdfs),
+            'rotated': rotated_count,
+            'copied': copied_count
+        }), 500
+
+    return jsonify({
+        'success': True,
+        'total': len(all_pdfs),
+        'rotated': rotated_count,
+        'copied': copied_count
+    })
 
 def open_browser():
     webbrowser.open(f'http://localhost:{PORT}')
 
 if __name__ == '__main__':
-    # Check if folder exists
     if not os.path.isdir(FOLDER):
         print(f"Error: Folder '{FOLDER}' does not exist. Create it and put PDFs inside.")
         exit(1)
-    # Start browser after a short delay
     threading.Timer(1.5, open_browser).start()
     app.run(host='127.0.0.1', port=PORT, debug=False)

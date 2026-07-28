@@ -19,13 +19,13 @@ from openpyxl.utils import get_column_letter
 from openpyxl.styles import Alignment
 
 # ========== CONFIGURATION ==========
-EXCEL1_PATH = "data/excel.xlsx"
+EXCEL1_PATH = "data/serijski/excel.xlsx"
 EXCEL1_SHEET = "Sheet1"
-EXCEL1_COL_EL = 0
-EXCEL1_COL_ID = 1
-EXCEL1_COL_OTP = 2
+EXCEL1_COL_EL = 1
+EXCEL1_COL_ID = 2
+EXCEL1_COL_OTP = 3
 
-EXCEL2_PATH = "data/serijski.xlsx"
+EXCEL2_PATH = "data/serijski/serijski.xlsx"
 EXCEL2_SHEET = "Sheet1"
 EXCEL2_COL_OTP = 2
 EXCEL2_COL_SER = 5

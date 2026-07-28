@@ -19,15 +19,15 @@ from openpyxl import load_workbook
 
 # ========== CONFIGURATION ==========
 #EXCEL_PATH = "data/CARNET_G1_G2_plan_v0.15.xlsx"
-EXCEL_PATH = "data/updated_excel.xlsx"
-CSV_PATH = "output/model2.csv"
-OUTPUT_DIR = "out"
-OUTPUT_FILE = "updated_excel.xlsx"
+EXCEL_PATH = "data/CARNET_G1_G2_plan_v0.20.xlsx"
+CSV_PATH = "out/models.csv"
+OUTPUT_DIR = "output"
+OUTPUT_FILE = "CARNET_G1_G2_plan_v0.20.xlsx"
 
 # Which number to look for in the CSV (column "Number")
-TARGET_NUMBER = "2"
+TARGET_NUMBER = "3"
 # What value to write into column B when matched
-VALUE_TO_WRITE = "2"
+VALUE_TO_WRITE = "3"
 # ===================================
 
 def load_csv_data(csv_path, target_number):
@@ -42,7 +42,7 @@ def load_csv_data(csv_path, target_number):
         with open(csv_path, 'r', encoding='utf-8') as f:
             reader = csv.DictReader(f)
             for row in reader:
-                el = row.get('EL', '').strip()
+                el = row.get('ELO', '').strip()
                 id_val = row.get('ID', '').strip()
                 number = row.get('Number', '').strip()
                 group_str = row.get('Group', '').strip()
