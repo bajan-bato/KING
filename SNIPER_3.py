@@ -33,7 +33,7 @@ START_ROW = 1
 COL_ELO = "B"
 COL_ID = "C"
 COL_OTPREMNICA = "D"
-COL_TIP = "F"
+COL_TIP = "E"
 
 NO_SERIAL_TEXT = "/"
 
@@ -805,12 +805,13 @@ def assign_serials_to_docx_table(table, stavka_col_idx, kolicina_col_idx, model_
 def process_docx_files(index):
     flags = []
     processed_count = 0
+    skipped_count = 0
     total_entries = 0
     total_matched = 0
 
     if not INPUT_DOCX_DIR.exists():
         flags.append(["", "", "GREŠKA", "", f"Input folder ne postoji: {INPUT_DOCX_DIR}"])
-        return flags, 0, [], 0, 0
+        return flags, 0, 0, [], 0, 0
 
     docx_files = sorted(
         [p for p in INPUT_DOCX_DIR.glob("*.docx") if not p.name.startswith("~$")],
@@ -884,6 +885,17 @@ def process_docx_files(index):
         for warning, serial, details in table_flags:
             flags.append([docx_path.name, record.otpremnica, warning, serial, details])
 
+        if matched_count == 0:
+            flags.append([
+                docx_path.name,
+                record.otpremnica,
+                "PRESKOČENO_BEZ_MATCHA",
+                "",
+                f"Nema upisanih serijskih brojeva (pronađeno redaka: {entry_count})"
+            ])
+            skipped_count += 1
+            continue
+
         output_path = unique_output_path(OUTPUT_DIR / docx_path.name)
 
         try:
@@ -892,7 +904,7 @@ def process_docx_files(index):
         except Exception as exc:
             flags.append([docx_path.name, record.otpremnica, "GREŠKA_SPRESMANJA_DOCX", "", str(exc)])
 
-    return flags, processed_count, docx_files, total_entries, total_matched
+    return flags, processed_count, skipped_count, docx_files, total_entries, total_matched
 
 
 # ============================================================
@@ -961,7 +973,7 @@ def append_sheet(wb, title, headers, rows):
     style_sheet(ws)
 
 
-def write_flags_workbook(flags, docx_files, total_entries, total_matched):
+def write_flags_workbook(flags, docx_files, processed_count, skipped_count, total_entries, total_matched):
     errors = sum(1 for row in flags if row[2] in {
         "NIJE_MATCHANO",
         "GREŠKA",
@@ -980,6 +992,8 @@ def write_flags_workbook(flags, docx_files, total_entries, total_matched):
 
     append_sheet(wb, "Sažetak", ["Stavka", "Vrijednost"], [
         ["Pronađeno DOCX datoteka", len(docx_files)],
+        ["Spremljeno u out/", processed_count],
+        ["Preskočeno (bez matcha)", skipped_count],
         ["Pronađeno redaka/opreme", total_entries],
         ["Matchano redaka/opreme", total_matched],
         ["Grešaka / nematchanih", errors],
@@ -1007,18 +1021,21 @@ def main():
         main_records = read_main_excel_records()
         index = build_main_index(main_records)
 
-        flags, processed_count, docx_files, total_entries, total_matched = process_docx_files(index)
+        flags, processed_count, skipped_count, docx_files, total_entries, total_matched = process_docx_files(index)
 
         write_flags_workbook(
             flags=flags,
             docx_files=docx_files,
+            processed_count=processed_count,
+            skipped_count=skipped_count,
             total_entries=total_entries,
             total_matched=total_matched,
         )
 
         print(f"Main Excel records read: {len(main_records)}")
         print(f"DOCX files found: {len(docx_files)}")
-        print(f"DOCX files processed/saved: {processed_count}")
+        print(f"DOCX files saved to out/: {processed_count}")
+        print(f"DOCX files skipped (no match): {skipped_count}")
         print(f"Entries found: {total_entries}")
         print(f"Entries matched: {total_matched}")
         print(f"Flags workbook saved to: {OUTPUT_FLAGS_EXCEL}")

@@ -25,16 +25,16 @@ SHEETS_ELU = {
 }
 
 # Excel for ELO
-EXCEL_ELO = "data/CARNET_G1_G2_plan_v0.30.xlsx"
+EXCEL_ELO = "data/CARNET_G1_G2_plan_v0.32.xlsx"
 SHEETS_ELO = {
     1: "G1_ planiranje",
     2: "G2_ planiranje",
 }
 
 # Column indices (0-based)
-COL_EL = 2      # C
-COL_ID = 3      # D
-COL_TIP = 5     # F
+COL_EL  = 3      # C
+COL_ID  = 4      # D
+COL_TIP = 7     # F
 
 REMOVE_PREFIX = "Multimedijska oprema - "
 FUZZY_THRESHOLD = 0.2

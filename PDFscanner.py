@@ -71,16 +71,16 @@ request_count = 0
 # EXCEL CONFIGURATION
 # ============================================================
 
-EXCEL_PATH = "data/CARNET_G1_G2_plan usluga_v0.10.xlsx"
+EXCEL_PATH = "data/CARNET_G1_G2_plan_v0.32.xlsx"
 
 EXCEL_SHEETS = {
-    1: "G1_ plan usluga",
-    2: "G2_ plan usluga",
+    1: "G1_ planiranje",
+    2: "G2_ planiranje",
 }
 
-EXCEL_EL_COL = 2
-EXCEL_ID_COL = 3
-EXCEL_MODEL_COL = 6
+EXCEL_EL_COL = 3
+EXCEL_ID_COL = 4
+EXCEL_MODEL_COL = 7
 
 # ============================================================
 
@@ -624,7 +624,7 @@ def process_pdf(
         all_rows.append((el_part, id_part, model, number))
 
         safe_title = safe_filename(title_str.replace(" ", "_"), default="EL_ID")
-        out_name = f"G{group_num} ELU {safe_title}.pdf"
+        out_name = f"G{group_num} ELO {safe_title}.pdf"
         out_path = os.path.join(source_output_dir, out_name)
         out_path = unique_path(out_path)
 

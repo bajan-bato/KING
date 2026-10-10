@@ -18,7 +18,7 @@ from PIL import Image
 from PyPDF2 import PdfReader, PdfWriter
 
 # ========== CONFIGURATION ==========
-FOLDER = r"sortiranje_pdf"                 # folder containing original PDFs (can contain subfolders)
+FOLDER = r"out/ELU/4. G2 Multifunkcionalni sustav za udaljeno spajanje 16. 9"                 # folder containing original PDFs (can contain subfolders)
 OUTPUT_FOLDER = "rotated"       # folder for output copies (same subfolder structure)
 PORT = 5000
 # ===================================
