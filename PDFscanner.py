@@ -56,7 +56,7 @@ from PyPDF2 import PdfReader, PdfWriter
 # API CONFIGURATION
 # ============================================================
 
-KEYS = ["K88983503488957", "K84455376988957", "K87941860488957"]
+KEYS = ["K8915264479049388957", "K8592081237341188957", "K8207779813290988957"]
 API_KEY = KEYS[0]
 OCR_API_URL = "https://api.ocr.space/parse/image"
 OCR_ENGINE = 2
@@ -71,16 +71,16 @@ request_count = 0
 # EXCEL CONFIGURATION
 # ============================================================
 
-EXCEL_PATH = "data/CARNET_G1_G2_plan_v0.32.xlsx"
+EXCEL_PATH = "data/CARNET_G1_G2_plan aneks_v0.10.xlsx"
 
 EXCEL_SHEETS = {
     1: "G1_ planiranje",
     2: "G2_ planiranje",
 }
 
-EXCEL_EL_COL = 3
-EXCEL_ID_COL = 4
-EXCEL_MODEL_COL = 7
+EXCEL_EL_COL = 2
+EXCEL_ID_COL = 3
+EXCEL_MODEL_COL = 6
 
 # ============================================================
 

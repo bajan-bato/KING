@@ -7,28 +7,28 @@ from openpyxl import load_workbook
 # CONFIG
 # ============================================================
 
-INPUT_EXCEL = "data/CARNET_G1_G2_plan_v0.32.xlsx"
-OUTPUT_EXCEL = "out/CARNET_G1_G2_plan_v0.32.xlsx"
+INPUT_EXCEL = "data/CARNET_G1_G2_plan usluga_v0.14.xlsx"
+OUTPUT_EXCEL = "out/CARNET_G1_G2_plan usluga_v0.14.xlsx"
 
 # Now this scans recursively through every folder inside out/
-INPUT_PDF_DIR = "out/ELO"
+INPUT_PDF_DIR = "out/"
 
 LOG_FILE = "out/unmatched_pdfs.log"
 
 # Filename group -> Excel sheet
 SHEETS = {
-    "1": "G1_ planiranje",
-    "2": "G2_ planiranje",
+    "1": "G1_ plan usluga",
+    "2": "G2_ plan usluga",
 }
 
 # Excel columns
 COL_PPZ = "B"
-COL_EL = "D"
-COL_ID = "E"
-COL_TIP = "H"  # hardcoded for later use if needed
+COL_EL = "C"
+COL_ID = "D"
+COL_TIP = "F"
 
 # Value to write into COL_PPZ when PDF is matched
-MATCH_VALUE = 8
+MATCH_VALUE = 6
 
 # If True, bad/unmarked PDFs are written to the log.
 # If False, files like UNMARKED_page_001.pdf are silently ignored.
@@ -38,7 +38,7 @@ LOG_BAD_FILENAMES = True
 
 
 PDF_PATTERN = re.compile(
-    r"^G\s*(?P<group>[12])\s+ELO\s+(?P<el>.+?)-(?P<id>.+?)(?:__\d+)?\.pdf$",
+    r"^G\s*(?P<group>[12])\s+ELU\s+(?P<el>.+?)-(?P<id>.+?)(?:__\d+)?\.pdf$",
     re.IGNORECASE,
 )
 

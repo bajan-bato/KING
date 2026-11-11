@@ -11,8 +11,9 @@ from docx.shared import Cm, Pt
 from docx.table import Table
 from docx.text.paragraph import Paragraph
 
-# ---------- POSTAVKE ----------
-
+# ============================================================
+# CONFIG
+# ============================================================
 MARGIN_LEFT = 1.27
 MARGIN_RIGHT = 1.27
 MARGIN_TOP = None
@@ -21,85 +22,285 @@ MARGIN_BOTTOM = None
 SKIP_PAGES = 1
 
 TEXT_INDENT = 1.27
+
 FIRST_BULLET_INDENT = 1
 BULLET_LEVEL_INDENT = 0.75
 BULLET_TEXT_OFFSET = 0.75
+
 FIRST_LINE_INDENT = None
 HEADER_LEFT_DISTANCE = None
 
-# Dodatno uvlačenje (cm) za nested listu (bullet, a) b) c), 1.1. 1.2., rimske...)
 NESTED_BULLET_EXTRA_INDENT = 0.75
-
-# Debug ispis za liste
 DEBUG_LISTS = False
+
+INHERIT_LIST_LEVEL = False
 
 IMAGE_ALIGNMENT = "center"
 IMAGE_EDGE_DISTANCE = None
-
-IMAGE_WIDTH_CM = 12
+IMAGE_WIDTH_CM = 16            # = TABLE_WIDTH_CM -> slike i tablice iste sirine
 IMAGE_HEIGHT_CM = None
+IMAGE_MAX_HEIGHT_CM = 14       # visoke slike se smanje da stanu na stranicu (tada su uze)
 IMAGE_KEEP_ASPECT_RATIO = True
-
 IMAGE_BORDER = True
 IMAGE_BORDER_WIDTH_PT = 1.0
 IMAGE_BORDER_COLOR = "000000"
 
-TABLE_ALIGNMENT = "left"
-TABLE_EDGE_DISTANCE = 1.27
-
-SHRINK_WIDE_TABLES = False
-
-# Word COM: slika + caption (Figure N) na istoj stranici.
-# Usporava obradu (otvara Word). Isključi ako nije potrebno.
-ENSURE_IMAGE_CAPTION_SAME_PAGE = True
-
+TABLE_ALIGNMENT = "center"
+TABLE_EDGE_DISTANCE = None
+SHRINK_WIDE_TABLES = True
+TABLE_WIDTH_CM = 16
+CAPTION_GAP_PT = 0             # razmak tablica/slika -> opis (LLD: bez razmaka)
+CAPTION_BOLD = False           # True/False: cijeli opis (Table N: ...) podebljan ili ne; None = ne diraj
+NORMALIZE_CAPTIONS = True      # "Table 4:Text" / "Table 48:  Text" -> "Table 4: Text"
+KEEP_CAPTION_WITH_OBJECT = True  # keepNext: slika/zadnji red tablice ostaje na istoj stranici kao opis
+UPDATE_FIELDS_ON_OPEN = True   # Word pri otvaranju ponudi azuriranje sadrzaja i popisa tablica/slika
+ENSURE_IMAGE_CAPTION_SAME_PAGE = False  # stari COM nacin (spor); zamijenjen s KEEP_CAPTION_WITH_OBJECT
+SYMBOL_FONTS = ("symbol", "wingdings", "webdings", "courier new")  # fontovi koje ne mijenjamo (bulleti)
 FONT_NAME = "CorpoS"
 FONT_SIZE = None
-HEADING_FONT_SIZE = None
 
+HEADING_FONT_SIZE = None
 LINE_SPACING = None
+
 PARAGRAPH_SPACING_BEFORE = 1.5
 PARAGRAPH_SPACING_AFTER = 1.5
+
 HEADING_SPACING_BEFORE = 12
 HEADING_SPACING_AFTER = 8
 
 TABLE_SPACING_BEFORE = 16
 TABLE_SPACING_AFTER = 16
+
 IMAGE_SPACING_BEFORE = 12
 IMAGE_SPACING_AFTER = 16
 
 TEXT_ALIGNMENT = "justify"
 HEADING_ALIGNMENT = "left"
 
-# ---------- KRAJ POSTAVKI ----------
-
 IN_DIR = Path("in")
 OUT_DIR = Path("out")
-
 CAPTION_RE = re.compile(r"^(?:Figure|Fig\.?|Table)\s+\d+", re.IGNORECASE)
 CAPTION_ONLY_RE = re.compile(r"^(?:Figure|Fig\.?|Slika)\s*\d+", re.IGNORECASE)
 
+EMU_PER_TWIP = 635
 
+
+# ============================================================
+# OSNOVNI HELPERS
+# ============================================================
 def _align(name):
-    return {
-        "left": WD_ALIGN_PARAGRAPH.LEFT,
-        "center": WD_ALIGN_PARAGRAPH.CENTER,
-        "right": WD_ALIGN_PARAGRAPH.RIGHT,
-        "justify": WD_ALIGN_PARAGRAPH.JUSTIFY,
-    }.get(name)
+    return {"left": WD_ALIGN_PARAGRAPH.LEFT, "center": WD_ALIGN_PARAGRAPH.CENTER,
+            "right": WD_ALIGN_PARAGRAPH.RIGHT, "justify": WD_ALIGN_PARAGRAPH.JUSTIFY}.get(name)
 
 
 def _has_page_break_before(p_el):
     pPr = p_el.find(qn("w:pPr"))
-    if pPr is None:
+    return pPr is not None and pPr.find(qn("w:pageBreakBefore")) is not None
+
+
+def _has_any_section_break(p_el):
+    if p_el.tag != qn("w:p"):
         return False
-    return pPr.find(qn("w:pageBreakBefore")) is not None
+    pPr = p_el.find(qn("w:pPr"))
+    return pPr is not None and pPr.find(qn("w:sectPr")) is not None
 
 
 def _inline_page_breaks(p_el):
     return sum(1 for br in p_el.iter(qn("w:br")) if br.get(qn("w:type")) == "page")
 
 
+def _has_image(p):
+    return any(r._element.findall(".//" + qn("w:drawing")) or r._element.findall(".//" + qn("w:pict"))
+               for r in p.runs)
+
+
+def _is_heading_style_id(style_id):
+    if not style_id:
+        return False
+    s = style_id.lower().replace(" ", "")
+    return s.startswith(("heading", "naslov", "title", "podnaslov"))
+
+
+def _is_heading(p):
+    style = p.style
+    if style is None:
+        return False
+    name = getattr(style, "name", None)
+    if name and name.startswith(("Heading", "Naslov", "Title")):
+        return True
+    try:
+        return _is_heading_style_id(style.style_id or "")
+    except Exception:
+        return False
+
+
+def _is_toc_paragraph(p_el):
+    pPr = p_el.find(qn("w:pPr"))
+    if pPr is None:
+        return False
+    pStyle = pPr.find(qn("w:pStyle"))
+    if pStyle is not None:
+        sv = (pStyle.get(qn("w:val")) or "").lower()
+        if "toc" in sv or "tableoffigures" in sv or "tableoftables" in sv:
+            return True
+    tabs = pPr.find(qn("w:tabs"))
+    if tabs is not None and any(tab.get(qn("w:leader")) for tab in tabs.findall(qn("w:tab"))):
+        return True
+    return False
+
+
+def _list_info(p):
+    pPr = p._element.find(qn("w:pPr"))
+    if pPr is not None:
+        numPr = pPr.find(qn("w:numPr"))
+        if numPr is not None:
+            ilvl = numPr.find(qn("w:ilvl"))
+            return int(ilvl.get(qn("w:val"))) if ilvl is not None else 0
+    style = p.style
+    if style is not None and style.name:
+        n = style.name
+        if n.startswith("List") or "Bullet" in n or "Number" in n or n.startswith("Popis"):
+            return 0
+    return None
+
+
+def _bullet_indent(level, extra_cm=0):
+    if None in (FIRST_BULLET_INDENT, BULLET_LEVEL_INDENT):
+        return None
+    return Cm((TEXT_INDENT or 0) + FIRST_BULLET_INDENT + level * BULLET_LEVEL_INDENT + (extra_cm or 0))
+
+
+def _ensure_space(p_el, before=None, after=None):
+    if p_el is None or p_el.tag != qn("w:p"):
+        return
+    pf = Paragraph(p_el, None).paragraph_format
+    if before is not None:
+        cur = pf.space_before.pt if pf.space_before is not None else 0
+        if cur < before:
+            pf.space_before = Pt(before)
+    if after is not None:
+        cur = pf.space_after.pt if pf.space_after is not None else 0
+        if cur < after:
+            pf.space_after = Pt(after)
+
+
+def _force_space(p_el, before=None, after=None):
+    if p_el is None or p_el.tag != qn("w:p"):
+        return
+    pf = Paragraph(p_el, None).paragraph_format
+    if before is not None:
+        pf.space_before = Pt(before)
+    if after is not None:
+        pf.space_after = Pt(after)
+
+
+def _zero_ind(p_el):
+    """Eksplicitno postavi sve indent atribute na 0 na paragrafu (nadjačava stil)."""
+    if p_el is None or p_el.tag != qn("w:p"):
+        return
+    pPr = p_el.find(qn("w:pPr"))
+    if pPr is None:
+        pPr = OxmlElement("w:pPr")
+        p_el.insert(0, pPr)
+    for ind_el in pPr.findall(qn("w:ind")):
+        pPr.remove(ind_el)
+    ind = OxmlElement("w:ind")
+    for attr in ("w:left", "w:start", "w:right", "w:end",
+                 "w:firstLine", "w:hanging",
+                 "w:leftChars", "w:startChars", "w:rightChars", "w:endChars",
+                 "w:firstLineChars", "w:hangingChars"):
+        ind.set(qn(attr), "0")
+    pPr.append(ind)
+
+
+def _set_left_indent_cm(p_el, cm_val):
+    pf = Paragraph(p_el, None).paragraph_format
+    pf.left_indent = Cm(cm_val)
+    pPr = p_el.find(qn("w:pPr"))
+    if pPr is None:
+        return
+    ind = pPr.find(qn("w:ind"))
+    if ind is None:
+        return
+    for attr in ("w:leftChars", "w:startChars", "w:firstLineChars",
+                 "w:endChars", "w:rightChars", "w:hangingChars"):
+        a = qn(attr)
+        if ind.get(a) is not None:
+            del ind.attrib[a]
+
+
+# ============================================================
+# FONT
+# ============================================================
+def _set_rFonts(rPr, name):
+    rFonts = rPr.find(qn("w:rFonts"))
+    if rFonts is None:
+        rFonts = OxmlElement("w:rFonts")
+        rPr.insert(0, rFonts)
+    for attr in ("w:ascii", "w:hAnsi", "w:eastAsia", "w:cs"):
+        rFonts.set(qn(attr), name)
+
+
+def _is_symbol_only_run(r_el):
+    """Run s posebnim simbolom (w:sym ili font tipa Symbol/Wingdings) - font se ne mijenja.
+    Obicna interpunkcija (npr. ': ' u opisu tablice) dobiva isti font kao ostatak teksta."""
+    if r_el.find(qn("w:sym")) is not None:
+        return True
+    rFonts = r_el.find(qn("w:rPr") + "/" + qn("w:rFonts"))
+    if rFonts is not None:
+        name = (rFonts.get(qn("w:ascii")) or rFonts.get(qn("w:hAnsi")) or "").lower()
+        if name.startswith(SYMBOL_FONTS):
+            return True
+    return False
+
+
+def _apply_font_to_runs(root_el):
+    if FONT_NAME is None or root_el is None:
+        return
+    for r_el in root_el.iter(qn("w:r")):
+        if _is_symbol_only_run(r_el):
+            continue
+        rPr = r_el.find(qn("w:rPr"))
+        if rPr is None:
+            rPr = OxmlElement("w:rPr")
+            r_el.insert(0, rPr)
+        _set_rFonts(rPr, FONT_NAME)
+
+
+def _set_run_font(run, size_pt):
+    if FONT_NAME is not None:
+        _set_rFonts(run._element.get_or_add_rPr(), FONT_NAME)
+    if size_pt is not None:
+        run.font.size = Pt(size_pt)
+
+
+def _apply_font_everywhere(doc):
+    if FONT_NAME is None:
+        return
+    _apply_font_to_runs(doc.element.body)
+    for s in doc.sections:
+        for hf in (s.header, s.footer, s.first_page_header, s.first_page_footer,
+                   s.even_page_header, s.even_page_footer):
+            if hf is not None:
+                try:
+                    _apply_font_to_runs(hf._element)
+                except Exception:
+                    pass
+    for attr in ("footnotes_part", "endnotes_part"):
+        try:
+            part = getattr(doc.part, attr)
+        except (AttributeError, KeyError, NotImplementedError):
+            continue
+        if part is not None:
+            try:
+                _apply_font_to_runs(part.element)
+            except Exception:
+                pass
+
+
+# ============================================================
+# SKIP PAGES, MARGINE, HEADER/FOOTER
+# ============================================================
 def _disable_track_changes(doc):
     settings = doc.settings.element
     for el in settings.findall(qn("w:trackChanges")):
@@ -114,19 +315,17 @@ def _isolate_skip_pages(doc):
     if body_sectPr is None:
         return False
     original_sectPr = copy.deepcopy(body_sectPr)
-
     for t in original_sectPr.findall(qn("w:type")):
         original_sectPr.remove(t)
     type_el = OxmlElement("w:type")
     type_el.set(qn("w:val"), "continuous")
     original_sectPr.insert(0, type_el)
-
     counter = 0
     prev_p = None
     split_done = False
     for el in body:
         if el.tag == qn("w:p"):
-            if _has_page_break_before(el):
+            if _has_page_break_before(el) or _has_any_section_break(el):
                 counter += 1
             if counter >= SKIP_PAGES and prev_p is not None and not split_done:
                 nxt = prev_p.getnext()
@@ -194,72 +393,24 @@ def _apply_header_indent(doc):
                 p.paragraph_format.left_indent = Cm(HEADER_LEFT_DISTANCE)
 
 
-# ---------- HEADING DETEKCIJA (jezik-nezavisno) ----------
-
-def _is_heading_style_id(style_id):
-    if not style_id:
-        return False
-    s = style_id.lower().replace(" ", "")
-    return (
-        s.startswith("heading")
-        or s.startswith("naslov")
-        or s.startswith("title")
-        or s.startswith("podnaslov")
-    )
-
-
-def _is_heading(p):
-    style = p.style
-    if style is None:
-        return False
-    name = getattr(style, "name", None)
-    if name and name.startswith(("Heading", "Naslov", "Title")):
-        return True
-    try:
-        style_id = style.style_id or ""
-    except Exception:
-        style_id = ""
-    return _is_heading_style_id(style_id)
-
-
-def _list_info(p):
-    pPr = p._element.find(qn("w:pPr"))
-    if pPr is not None:
-        numPr = pPr.find(qn("w:numPr"))
-        if numPr is not None:
-            ilvl = numPr.find(qn("w:ilvl"))
-            return int(ilvl.get(qn("w:val"))) if ilvl is not None else 0
-    style = p.style
-    if style is not None and style.name:
-        name = style.name
-        if name.startswith("List") or "Bullet" in name or "Number" in name or name.startswith("Popis"):
-            return 0
-    return None
-
-
-# ---------- NUMERACIJA ----------
-
+# ============================================================
+# NUMERACIJA
+# ============================================================
 _num_info_cache = {}
 
 
 def _get_num_info(doc, num_id, ilvl):
-    """Vraća (numFmt, lvlText) za dati numId/ilvl."""
     key = (num_id, ilvl)
     if key in _num_info_cache:
         return _num_info_cache[key]
-
     result_fmt = None
     result_text = None
-
     try:
-        numbering_part = doc.part.numbering_part
+        numbering_el = doc.part.numbering_part.element
     except (KeyError, NotImplementedError, AttributeError):
         _num_info_cache[key] = (None, None)
         return (None, None)
-
-    numbering_el = numbering_part.element
     abstract_id = None
-
     for num in numbering_el.findall(qn("w:num")):
         if num.get(qn("w:numId")) != str(num_id):
             continue
@@ -281,7 +432,6 @@ def _get_num_info(doc, num_id, ilvl):
             if ref is not None:
                 abstract_id = ref.get(qn("w:val"))
         break
-
     if result_fmt is None and abstract_id is not None:
         for abstract_num in numbering_el.findall(qn("w:abstractNum")):
             if abstract_num.get(qn("w:abstractNumId")) != abstract_id:
@@ -297,7 +447,6 @@ def _get_num_info(doc, num_id, ilvl):
                     result_text = text_el.get(qn("w:val"))
                 break
             break
-
     _num_info_cache[key] = (result_fmt, result_text)
     return (result_fmt, result_text)
 
@@ -327,105 +476,39 @@ def _get_paragraph_num_info(p):
 
 
 def _classify_list_item(doc, p):
-    """(is_primary_numbered, is_nested_list_item)."""
-    lvl = _list_info(p)
-    if lvl is None:
+    if _list_info(p) is None:
         return False, False
-
     num_id, ilvl = _get_paragraph_num_info(p)
     if num_id is None:
         style = p.style
-        if style is not None and style.name:
-            name = style.name
-            if "Bullet" in name or "Popis" in name:
-                return False, True
+        if style is not None and style.name and ("Bullet" in style.name or "Popis" in style.name):
+            return False, True
         return False, False
-
     fmt, lvl_text = _get_num_info(doc, num_id, ilvl)
     if fmt is None or fmt == "none":
         return False, False
-
     if fmt == "bullet":
         return False, True
-
     if fmt == "decimal":
-        if lvl_text:
-            parts = re.findall(r"%\d+", lvl_text)
-            if len(parts) >= 2:
-                return False, True
-        if ilvl == 0:
-            return True, False
-        return False, True
-
+        if lvl_text and len(re.findall(r"%\d+", lvl_text)) >= 2:
+            return False, True
+        return (ilvl == 0), (ilvl != 0)
     return False, True
-
-
-# ---------- POMOĆNE ----------
-
-def _has_image(p):
-    for run in p.runs:
-        el = run._element
-        if el.findall(".//" + qn("w:drawing")) or el.findall(".//" + qn("w:pict")):
-            return True
-    return False
-
-
-def _set_run_font(run, size_pt):
-    if FONT_NAME is not None:
-        rPr = run._element.get_or_add_rPr()
-        rFonts = rPr.find(qn("w:rFonts"))
-        if rFonts is None:
-            rFonts = OxmlElement("w:rFonts")
-            rPr.insert(0, rFonts)
-        for attr in ("w:ascii", "w:hAnsi", "w:eastAsia", "w:cs"):
-            rFonts.set(qn(attr), FONT_NAME)
-    if size_pt is not None:
-        run.font.size = Pt(size_pt)
-
-
-def _bullet_indent(level, extra_cm=0):
-    if TEXT_INDENT is None or FIRST_BULLET_INDENT is None or BULLET_LEVEL_INDENT is None:
-        return None
-    return Cm(TEXT_INDENT + FIRST_BULLET_INDENT + level * BULLET_LEVEL_INDENT + (extra_cm or 0))
-
-
-def _ensure_space_after(p_el, pts):
-    if pts is None:
-        return
-    para = Paragraph(p_el, None)
-    pf = para.paragraph_format
-    cur = pf.space_after.pt if pf.space_after is not None else 0
-    if cur < pts:
-        pf.space_after = Pt(pts)
-
-
-def _ensure_space_before(p_el, pts):
-    if pts is None:
-        return
-    para = Paragraph(p_el, None)
-    pf = para.paragraph_format
-    cur = pf.space_before.pt if pf.space_before is not None else 0
-    if cur < pts:
-        pf.space_before = Pt(pts)
 
 
 def _is_heading_numbering(abstract_num):
     for lvl in abstract_num.findall(qn("w:lvl")):
         pStyle = lvl.find(qn("w:pStyle"))
-        if pStyle is None:
-            continue
-        style_id = pStyle.get(qn("w:val")) or ""
-        if _is_heading_style_id(style_id):
+        if pStyle is not None and _is_heading_style_id(pStyle.get(qn("w:val")) or ""):
             return True
     return False
 
 
 def _fix_numbering_indents(doc):
     try:
-        numbering_part = doc.part.numbering_part
+        numbering_el = doc.part.numbering_part.element
     except (KeyError, NotImplementedError, AttributeError):
         return
-    numbering_el = numbering_part.element
     for abstract_num in numbering_el.findall(qn("w:abstractNum")):
         if _is_heading_numbering(abstract_num):
             continue
@@ -452,6 +535,28 @@ def _fix_numbering_indents(doc):
                 del ind.attrib[qn("w:firstLine")]
 
 
+# ============================================================
+# SLIKE
+# ============================================================
+def _containing_table_col_count(el):
+    p = el.getparent()
+    while p is not None:
+        if p.tag == qn("w:tbl"):
+            grid = p.find(qn("w:tblGrid"))
+            if grid is None:
+                return 0
+            return len(grid.findall(qn("w:gridCol")))
+        p = p.getparent()
+    return None
+
+
+def _should_skip_image_resize(drawing):
+    cols = _containing_table_col_count(drawing)
+    if cols is None:
+        return False
+    return cols > 1
+
+
 def _add_image_border(container):
     EMU_PER_PT = 12700
     width_emu = int(IMAGE_BORDER_WIDTH_PT * EMU_PER_PT)
@@ -472,9 +577,9 @@ def _add_image_border(container):
         ln.append(solidFill)
         insert_after = None
         for child in spPr:
-            if child.tag in (qn("a:xfrm"), qn("a:prstGeom"), qn("a:custGeom"),
-                             qn("a:noFill"), qn("a:solidFill"), qn("a:gradFill"),
-                             qn("a:blipFill"), qn("a:pattFill"), qn("a:grpFill")):
+            if child.tag in (qn("a:xfrm"), qn("a:prstGeom"), qn("a:custGeom"), qn("a:noFill"),
+                             qn("a:solidFill"), qn("a:gradFill"), qn("a:blipFill"),
+                             qn("a:pattFill"), qn("a:grpFill")):
                 insert_after = child
         if insert_after is not None:
             insert_after.addnext(ln)
@@ -488,31 +593,33 @@ def _process_drawing(drawing, emu_per_cm):
     container = inline if inline is not None else anchor
     if container is None:
         return
-    extent = container.find(qn("wp:extent"))
-    if extent is not None:
-        try:
-            cx_orig = int(extent.get("cx"))
-            cy_orig = int(extent.get("cy"))
-        except (TypeError, ValueError):
-            cx_orig = cy_orig = 0
-        if cx_orig > 0 and cy_orig > 0:
-            new_cx = None
-            new_cy = None
-            if IMAGE_WIDTH_CM is not None:
-                new_cx = int(IMAGE_WIDTH_CM * emu_per_cm)
-            if IMAGE_HEIGHT_CM is not None:
-                new_cy = int(IMAGE_HEIGHT_CM * emu_per_cm)
-            if new_cx is not None and new_cy is None:
-                new_cy = int(new_cx * (cy_orig / cx_orig)) if IMAGE_KEEP_ASPECT_RATIO else cy_orig
-            elif new_cx is None and new_cy is not None:
-                new_cx = int(new_cy * (cx_orig / cy_orig)) if IMAGE_KEEP_ASPECT_RATIO else cx_orig
-            if new_cx is not None and new_cy is not None:
-                extent.set("cx", str(new_cx))
-                extent.set("cy", str(new_cy))
-                for xfrm_ext in container.iter(qn("a:ext")):
-                    if xfrm_ext.get("cx") is not None and xfrm_ext.get("cy") is not None:
-                        xfrm_ext.set("cx", str(new_cx))
-                        xfrm_ext.set("cy", str(new_cy))
+    if not _should_skip_image_resize(drawing):
+        extent = container.find(qn("wp:extent"))
+        if extent is not None:
+            try:
+                cx_orig = int(extent.get("cx"))
+                cy_orig = int(extent.get("cy"))
+            except (TypeError, ValueError):
+                cx_orig = cy_orig = 0
+            if cx_orig > 0 and cy_orig > 0:
+                new_cx = int(IMAGE_WIDTH_CM * emu_per_cm) if IMAGE_WIDTH_CM is not None else None
+                new_cy = int(IMAGE_HEIGHT_CM * emu_per_cm) if IMAGE_HEIGHT_CM is not None else None
+                if new_cx is not None and new_cy is None:
+                    new_cy = int(new_cx * (cy_orig / cx_orig)) if IMAGE_KEEP_ASPECT_RATIO else cy_orig
+                elif new_cx is None and new_cy is not None:
+                    new_cx = int(new_cy * (cx_orig / cy_orig)) if IMAGE_KEEP_ASPECT_RATIO else cx_orig
+                if new_cx is not None and new_cy is not None and IMAGE_MAX_HEIGHT_CM is not None:
+                    max_cy = int(IMAGE_MAX_HEIGHT_CM * emu_per_cm)
+                    if new_cy > max_cy:
+                        new_cx = int(new_cx * max_cy / new_cy)
+                        new_cy = max_cy
+                if new_cx is not None and new_cy is not None:
+                    extent.set("cx", str(new_cx))
+                    extent.set("cy", str(new_cy))
+                    for xfrm_ext in container.iter(qn("a:ext")):
+                        if xfrm_ext.get("cx") is not None and xfrm_ext.get("cy") is not None:
+                            xfrm_ext.set("cx", str(new_cx))
+                            xfrm_ext.set("cy", str(new_cy))
     if IMAGE_BORDER:
         _add_image_border(container)
 
@@ -521,7 +628,7 @@ def _resize_and_border_images(doc):
     EMU_PER_CM = 360000
     counter = 0
     for p_el in doc.element.body.iter(qn("w:p")):
-        if _has_page_break_before(p_el):
+        if _has_page_break_before(p_el) or _has_any_section_break(p_el):
             counter += 1
         if counter >= SKIP_PAGES:
             for drawing in p_el.iter(qn("w:drawing")):
@@ -529,6 +636,9 @@ def _resize_and_border_images(doc):
         counter += _inline_page_breaks(p_el)
 
 
+# ============================================================
+# CENTRIRANJE SLIKA I CAPTIONA
+# ============================================================
 def _center_parent_table_if_callout(p_el):
     tbl = p_el.getparent()
     while tbl is not None and tbl.tag != qn("w:tbl"):
@@ -539,14 +649,8 @@ def _center_parent_table_if_callout(p_el):
     if tblPr is None:
         return
     tblBorders = tblPr.find(qn("w:tblBorders"))
-    has_visible_border = False
-    if tblBorders is not None:
-        for border in tblBorders:
-            val = border.get(qn("w:val"))
-            if val and val not in ("none", "nil"):
-                has_visible_border = True
-                break
-    if has_visible_border:
+    if tblBorders is not None and any(
+            (b.get(qn("w:val")) and b.get(qn("w:val")) not in ("none", "nil")) for b in tblBorders):
         return
     for el in tblPr.findall(qn("w:tblInd")):
         tblPr.remove(el)
@@ -562,16 +666,12 @@ def _center_parent_table_if_callout(p_el):
 
 
 def _force_center_paragraph(p_el, doc=None):
-    # Sigurnosna brava: nikad ne diraj heading stilove.
     if doc is not None:
         pPr_check = p_el.find(qn("w:pPr"))
         if pPr_check is not None:
             pStyle = pPr_check.find(qn("w:pStyle"))
-            if pStyle is not None:
-                style_id = pStyle.get(qn("w:val")) or ""
-                if _is_heading_style_id(style_id):
-                    return
-
+            if pStyle is not None and _is_heading_style_id(pStyle.get(qn("w:val")) or ""):
+                return
     pPr = p_el.find(qn("w:pPr"))
     if pPr is None:
         pPr = OxmlElement("w:pPr")
@@ -582,9 +682,8 @@ def _force_center_paragraph(p_el, doc=None):
     jc = OxmlElement("w:jc")
     jc.set(qn("w:val"), "center")
     ind = OxmlElement("w:ind")
-    for attr in ("w:left", "w:right", "w:start", "w:end",
-                 "w:firstLine", "w:leftChars", "w:rightChars",
-                 "w:startChars", "w:endChars", "w:firstLineChars"):
+    for attr in ("w:left", "w:right", "w:start", "w:end", "w:firstLine", "w:leftChars",
+                 "w:rightChars", "w:startChars", "w:endChars", "w:firstLineChars"):
         ind.set(qn(attr), "0")
     rPr = pPr.find(qn("w:rPr"))
     if rPr is not None:
@@ -599,29 +698,13 @@ def _force_center_paragraph(p_el, doc=None):
 def _center_images_and_captions(doc):
     counter = 0
     for p_el in doc.element.body.iter(qn("w:p")):
-        if _has_page_break_before(p_el):
+        if _has_page_break_before(p_el) or _has_any_section_break(p_el):
             counter += 1
         if counter >= SKIP_PAGES:
-            p_obj = Paragraph(p_el, doc)
-            if _is_heading(p_obj):
+            if _is_heading(Paragraph(p_el, doc)):
                 counter += _inline_page_breaks(p_el)
                 continue
-
-            pPr = p_el.find(qn("w:pPr"))
-            is_toc = False
-            if pPr is not None:
-                pStyle = pPr.find(qn("w:pStyle"))
-                if pStyle is not None:
-                    style_val = (pStyle.get(qn("w:val")) or "").lower()
-                    if "toc" in style_val or "tableoffigures" in style_val:
-                        is_toc = True
-                tabs = pPr.find(qn("w:tabs"))
-                if tabs is not None:
-                    for tab in tabs.findall(qn("w:tab")):
-                        if tab.get(qn("w:leader")):
-                            is_toc = True
-                            break
-            if is_toc:
+            if _is_toc_paragraph(p_el):
                 counter += _inline_page_breaks(p_el)
                 continue
             has_img = bool(p_el.findall(".//" + qn("w:drawing"))) or bool(p_el.findall(".//" + qn("w:pict")))
@@ -633,6 +716,9 @@ def _center_images_and_captions(doc):
         counter += _inline_page_breaks(p_el)
 
 
+# ============================================================
+# FORMATIRANJE PARAGRAFA I TABLICA
+# ============================================================
 def _format_paragraph(p, inherit_list_level=None, force_alignment=None, extra_indent_cm=0):
     is_heading = _is_heading(p)
     lvl = _list_info(p)
@@ -640,6 +726,8 @@ def _format_paragraph(p, inherit_list_level=None, force_alignment=None, extra_in
     has_img = _has_image(p)
     size = HEADING_FONT_SIZE if is_heading else FONT_SIZE
     for run in p.runs:
+        if _is_symbol_only_run(run._element):
+            continue
         _set_run_font(run, size)
     pf = p.paragraph_format
     if LINE_SPACING is not None:
@@ -658,8 +746,12 @@ def _format_paragraph(p, inherit_list_level=None, force_alignment=None, extra_in
             pf.space_before = Pt(PARAGRAPH_SPACING_BEFORE)
         if PARAGRAPH_SPACING_AFTER is not None:
             pf.space_after = Pt(PARAGRAPH_SPACING_AFTER)
+
     if force_alignment is not None:
         pf.alignment = _align(force_alignment)
+        pf.left_indent = Cm(0)
+        pf.right_indent = Cm(0)
+        pf.first_line_indent = Cm(0)
     elif has_img and IMAGE_ALIGNMENT is not None:
         pf.alignment = _align(IMAGE_ALIGNMENT)
         pf.left_indent = Cm(0)
@@ -672,23 +764,20 @@ def _format_paragraph(p, inherit_list_level=None, force_alignment=None, extra_in
         pf.alignment = _align(HEADING_ALIGNMENT)
     elif TEXT_ALIGNMENT is not None and not is_heading:
         pf.alignment = _align(TEXT_ALIGNMENT)
+
     if effective_level is not None and not is_heading:
-        base = _bullet_indent(effective_level, extra_cm=extra_indent_cm)
-        if base is None:
-            base = _bullet_indent(0, extra_cm=extra_indent_cm)
+        base = _bullet_indent(effective_level, extra_cm=extra_indent_cm) or _bullet_indent(0, extra_cm=extra_indent_cm)
         if base is not None:
-            pf.left_indent = base
+            _set_left_indent_cm(p._element, base.cm)
         if lvl is not None and BULLET_TEXT_OFFSET is not None:
             pf.first_line_indent = Cm(-BULLET_TEXT_OFFSET)
-    elif not is_heading and not has_img:
-        if TEXT_INDENT is not None:
-            pf.left_indent = Cm(TEXT_INDENT)
+    elif not is_heading and not has_img and force_alignment is None and not _is_toc_paragraph(p._element):
+        if TEXT_INDENT:
+            _set_left_indent_cm(p._element, TEXT_INDENT)
+        else:
+            _zero_ind(p._element)
         if FIRST_LINE_INDENT is not None:
             pf.first_line_indent = Cm(FIRST_LINE_INDENT)
-    if force_alignment is not None:
-        pf.left_indent = Cm(0)
-        pf.right_indent = Cm(0)
-        pf.first_line_indent = Cm(0)
 
 
 def _format_table(t):
@@ -700,26 +789,19 @@ def _format_table(t):
     if tblpPr is not None:
         tblPr.remove(tblpPr)
     if TABLE_ALIGNMENT is not None:
-        t.alignment = {
-            "left": WD_TABLE_ALIGNMENT.LEFT,
-            "center": WD_TABLE_ALIGNMENT.CENTER,
-            "right": WD_TABLE_ALIGNMENT.RIGHT,
-        }.get(TABLE_ALIGNMENT)
+        t.alignment = {"left": WD_TABLE_ALIGNMENT.LEFT, "center": WD_TABLE_ALIGNMENT.CENTER,
+                       "right": WD_TABLE_ALIGNMENT.RIGHT}.get(TABLE_ALIGNMENT)
     existing_ind = tblPr.find(qn("w:tblInd"))
     if existing_ind is not None:
         tblPr.remove(existing_ind)
     if TABLE_ALIGNMENT in ("left", "right"):
         distance = TABLE_EDGE_DISTANCE if TABLE_EDGE_DISTANCE is not None else 0
-        twips = int(Cm(distance).twips)
-        if twips == 0:
-            twips = 1
+        twips = int(Cm(distance).twips) or 1
         tblInd = OxmlElement("w:tblInd")
         tblInd.set(qn("w:w"), str(twips))
         tblInd.set(qn("w:type"), "dxa")
-        successors = [qn("w:tblBorders"), qn("w:shd"), qn("w:tblLayout"),
-                      qn("w:tblCellMar"), qn("w:tblLook")]
         inserted = False
-        for succ in successors:
+        for succ in (qn("w:tblBorders"), qn("w:shd"), qn("w:tblLayout"), qn("w:tblCellMar"), qn("w:tblLook")):
             ref = tblPr.find(succ)
             if ref is not None:
                 ref.addprevious(tblInd)
@@ -733,7 +815,7 @@ def _format_all_tables(doc):
     counter = 0
     for el in doc.element.body:
         if el.tag == qn("w:p"):
-            if _has_page_break_before(el):
+            if _has_page_break_before(el) or _has_any_section_break(el):
                 counter += 1
             counter += _inline_page_breaks(el)
         elif el.tag == qn("w:tbl"):
@@ -742,20 +824,126 @@ def _format_all_tables(doc):
                     _format_table(Table(tbl_el, doc))
 
 
-def _shrink_one_table(tbl_el, avail_twips):
+# ============================================================
+# CROP SLIKA U TABLICAMA
+# ============================================================
+def _force_center_image_paragraph(drawing):
+    p = drawing.getparent()
+    while p is not None and p.tag != qn("w:p"):
+        p = p.getparent()
+    if p is None:
+        return
+    pPr = p.find(qn("w:pPr"))
+    if pPr is None:
+        pPr = OxmlElement("w:pPr")
+        p.insert(0, pPr)
+    for tag in (qn("w:jc"), qn("w:ind")):
+        for el in pPr.findall(tag):
+            pPr.remove(el)
+    jc = OxmlElement("w:jc")
+    jc.set(qn("w:val"), "center")
+    pPr.append(jc)
+    ind = OxmlElement("w:ind")
+    for attr in ("w:left", "w:right", "w:start", "w:end", "w:firstLine",
+                 "w:leftChars", "w:rightChars", "w:startChars", "w:endChars",
+                 "w:firstLineChars"):
+        ind.set(qn(attr), "0")
+    pPr.append(ind)
+
+
+def _crop_drawing_to_width(drawing, max_width_emu):
+    inline = drawing.find(qn("wp:inline"))
+    anchor = drawing.find(qn("wp:anchor"))
+    container = inline if inline is not None else anchor
+    if container is None:
+        return
+    extent = container.find(qn("wp:extent"))
+    if extent is None:
+        return
+    try:
+        cx = int(extent.get("cx"))
+    except (TypeError, ValueError):
+        return
+    if cx <= 0 or max_width_emu <= 0 or cx <= max_width_emu:
+        _force_center_image_paragraph(drawing)
+        return
+    fraction = (1 - max_width_emu / cx) / 2
+    crop_val = int(fraction * 100000)
+    for blip in drawing.iter(qn("a:blip")):
+        blipFill = blip.getparent()
+        if blipFill is None or blipFill.tag != qn("a:blipFill"):
+            continue
+        srcRect = blipFill.find(qn("a:srcRect"))
+        if srcRect is None:
+            srcRect = OxmlElement("a:srcRect")
+            blip.addnext(srcRect)
+        try:
+            l_old = int(srcRect.get("l") or "0")
+        except ValueError:
+            l_old = 0
+        try:
+            r_old = int(srcRect.get("r") or "0")
+        except ValueError:
+            r_old = 0
+        srcRect.set("l", str(min(100000, l_old + crop_val)))
+        srcRect.set("r", str(min(100000, r_old + crop_val)))
+    extent.set("cx", str(max_width_emu))
+    for xfrm_ext in container.iter(qn("a:ext")):
+        if xfrm_ext.get("cx") is not None:
+            xfrm_ext.set("cx", str(max_width_emu))
+    _force_center_image_paragraph(drawing)
+
+
+def _crop_images_in_table_cells(tbl_el, new_widths_twips):
+    for tr in tbl_el.findall(qn("w:tr")):
+        tcs = tr.findall(qn("w:tc"))
+        grid_col = 0
+        for tc in tcs:
+            tcPr = tc.find(qn("w:tcPr"))
+            span = 1
+            if tcPr is not None:
+                gs = tcPr.find(qn("w:gridSpan"))
+                if gs is not None:
+                    try:
+                        span = int(gs.get(qn("w:val")) or "1")
+                    except ValueError:
+                        span = 1
+            cell_twips = sum(new_widths_twips[grid_col:grid_col + span])
+            cell_emu = cell_twips * EMU_PER_TWIP
+            for drawing in tc.iter(qn("w:drawing")):
+                _crop_drawing_to_width(drawing, cell_emu)
+            grid_col += span
+
+
+def _set_fixed_layout(tbl_el):
     tblPr = tbl_el.find(qn("w:tblPr"))
     if tblPr is None:
         return
-    tblInd = tblPr.find(qn("w:tblInd"))
-    ind_twips = 0
-    if tblInd is not None:
-        try:
-            ind_twips = int(tblInd.get(qn("w:w")) or "0")
-        except ValueError:
-            pass
+    for el in tblPr.findall(qn("w:tblLayout")):
+        tblPr.remove(el)
+    layout = OxmlElement("w:tblLayout")
+    layout.set(qn("w:type"), "fixed")
+    inserted = False
+    for succ in (qn("w:tblCellMar"), qn("w:tblLook")):
+        ref = tblPr.find(succ)
+        if ref is not None:
+            ref.addprevious(layout)
+            inserted = True
+            break
+    if not inserted:
+        tblPr.append(layout)
+
+
+def _fit_table_to_width(tbl_el, target_twips):
+    tblPr = tbl_el.find(qn("w:tblPr"))
+    if tblPr is None:
+        return
     grid = tbl_el.find(qn("w:tblGrid"))
     if grid is None:
         return
+    for el in tblPr.findall(qn("w:tblInd")):
+        tblPr.remove(el)
+    avail = target_twips
     cols = grid.findall(qn("w:gridCol"))
     widths = []
     for c in cols:
@@ -764,48 +952,66 @@ def _shrink_one_table(tbl_el, avail_twips):
         except ValueError:
             widths.append(0)
     total = sum(widths)
-    if total <= 0:
+    if total <= 0 or total == avail:
+        _set_fixed_layout(tbl_el)
         return
-    limit = avail_twips - ind_twips
-    if total <= limit:
-        return
-    factor = limit / total
+    factor = avail / total
     new_widths = []
     for c, w in zip(cols, widths):
         new_w = max(200, int(w * factor))
         c.set(qn("w:w"), str(new_w))
         new_widths.append(new_w)
+    diff = avail - sum(new_widths)
+    if new_widths:
+        new_widths[-1] = max(200, new_widths[-1] + diff)
+        cols[-1].set(qn("w:w"), str(new_widths[-1]))
     for tr in tbl_el.findall(qn("w:tr")):
         for tc in tr.findall(qn("w:tc")):
             tcPr = tc.find(qn("w:tcPr"))
             if tcPr is None:
-                continue
+                tcPr = OxmlElement("w:tcPr")
+                tc.insert(0, tcPr)
             tcW = tcPr.find(qn("w:tcW"))
             if tcW is None:
-                continue
+                tcW = OxmlElement("w:tcW")
+                tcPr.append(tcW)
             try:
                 old_w = int(tcW.get(qn("w:w")) or "0")
             except ValueError:
-                continue
+                old_w = 0
             if old_w > 0:
                 tcW.set(qn("w:w"), str(max(200, int(old_w * factor))))
-                tcW.set(qn("w:type"), "dxa")
+            tcW.set(qn("w:type"), "dxa")
     tblW = tblPr.find(qn("w:tblW"))
     if tblW is None:
         tblW = OxmlElement("w:tblW")
         tblPr.append(tblW)
     tblW.set(qn("w:w"), str(sum(new_widths)))
     tblW.set(qn("w:type"), "dxa")
+    _set_fixed_layout(tbl_el)
+    if len(new_widths) > 1:
+        _crop_images_in_table_cells(tbl_el, new_widths)
     for tr in tbl_el.findall(qn("w:tr")):
         trPr = tr.find(qn("w:trPr"))
-        if trPr is not None:
-            trHeight = trPr.find(qn("w:trHeight"))
-            if trHeight is not None:
-                trHeight.set(qn("w:hRule"), "atLeast")
+        if trPr is None:
+            trPr = OxmlElement("w:trPr")
+            tr.insert(0, trPr)
+        trHeight = trPr.find(qn("w:trHeight"))
+        if trHeight is None:
+            trHeight = OxmlElement("w:trHeight")
+            trPr.append(trHeight)
+        trHeight.set(qn("w:hRule"), "atLeast")
 
 
 def _shrink_wide_tables(doc):
     if not SHRINK_WIDE_TABLES:
+        return
+    if TABLE_WIDTH_CM is not None:
+        target = int(Cm(TABLE_WIDTH_CM).twips)
+        for el in doc.element.body:
+            if el.tag == qn("w:tbl"):
+                for tbl_el in el.iter(qn("w:tbl")):
+                    _fit_table_to_width(tbl_el, target)
         return
     section_ends = set()
     for el in doc.element.body:
@@ -813,102 +1019,295 @@ def _shrink_wide_tables(doc):
             pPr = el.find(qn("w:pPr"))
             if pPr is not None and pPr.find(qn("w:sectPr")) is not None:
                 section_ends.add(el)
-    sections = list(doc.sections)
     sec_widths = []
-    for s in sections:
+    for s in doc.sections:
         try:
             w = s.page_width - s.left_margin - s.right_margin
             sec_widths.append(max(0, int(w / 635)))
         except Exception:
             sec_widths.append(0)
-    skip_sections = 1 if SKIP_PAGES > 0 else 0
     current_section = 0
     for el in doc.element.body:
         if el.tag == qn("w:p"):
             if el in section_ends:
                 current_section += 1
         elif el.tag == qn("w:tbl"):
-            if current_section < skip_sections:
-                continue
             if current_section >= len(sec_widths):
                 continue
             avail = sec_widths[current_section]
             if avail <= 0:
                 continue
             for tbl_el in el.iter(qn("w:tbl")):
-                _shrink_one_table(tbl_el, avail)
+                _fit_table_to_width(tbl_el, avail)
 
 
 def _clean_table_styles(doc):
-    styles_el = doc.styles.element
-    for style in styles_el.findall(qn("w:style")):
+    for style in doc.styles.element.findall(qn("w:style")):
         style_id = style.get(qn("w:styleId")) or ""
         if "TableGrid" not in style_id and not style_id.startswith("Table"):
             continue
         tblPr = style.find(qn("w:tblPr"))
         if tblPr is None:
             continue
-        for tag in (qn("w:tblInd"), qn("w:jc")):
+        for tag in (qn("w:tblInd"), qn("w:jc"), qn("w:tblLayout")):
             for el in tblPr.findall(tag):
                 tblPr.remove(el)
 
 
-def _remove_empty_paragraphs_around_captions(doc):
-    body = doc.element.body
-    elements = list(body)
-    to_remove = []
-
-    def kind_of_entry(entry):
-        if entry is None:
-            return "none"
-        tag, el, para = entry
-        if tag == "tbl":
-            return "table"
-        if para is not None and _has_image(para):
-            return "image"
-        if para is not None and para.text and CAPTION_RE.match(para.text.strip()):
-            return "caption"
+# ============================================================
+# CAPTION CLEANUP + SPACING
+# ============================================================
+def _block_kind(el, doc):
+    if el.tag == qn("w:tbl"):
+        return "table"
+    if el.tag != qn("w:p"):
         return "other"
+    pPr = el.find(qn("w:pPr"))
+    has_sect = pPr is not None and pPr.find(qn("w:sectPr")) is not None
+    has_pbb = pPr is not None and pPr.find(qn("w:pageBreakBefore")) is not None
+    if el.findall(".//" + qn("w:drawing")) or el.findall(".//" + qn("w:pict")):
+        return "image"
+    text = "".join(t.text or "" for t in el.iter(qn("w:t"))).strip()
+    if text:
+        return "caption" if CAPTION_RE.match(text) else "other"
+    if has_sect or has_pbb:
+        return "other"
+    return "empty"
 
-    for i, el in enumerate(elements):
-        if el.tag != qn("w:p"):
+
+def _iter_containers(doc):
+    seen = set()
+    roots = [doc.element.body]
+    yield doc.element.body
+    seen.add(id(doc.element.body))
+    for s in doc.sections:
+        for hf in (s.header, s.footer, s.first_page_header, s.first_page_footer,
+                   s.even_page_header, s.even_page_footer):
+            if hf is None:
+                continue
+            el = hf._element
+            if id(el) in seen:
+                continue
+            seen.add(id(el))
+            roots.append(el)
+            yield el
+    for root in roots:
+        for el in root.iter():
+            if el.tag in (qn("w:tc"), qn("w:txbxContent")):
+                if id(el) in seen:
+                    continue
+                seen.add(id(el))
+                yield el
+
+
+def _process_container_empties(container, doc):
+    children = [c for c in container if c.tag in (qn("w:p"), qn("w:tbl"))]
+    n = len(children)
+    to_remove = []
+    i = 0
+    while i < n:
+        if _block_kind(children[i], doc) != "empty":
+            i += 1
             continue
-        p = Paragraph(el, doc)
-        if p.text.strip() or _has_image(p):
-            continue
-        prev_info = None
-        for j in range(i - 1, -1, -1):
-            cur = elements[j]
-            if cur.tag == qn("w:tbl"):
-                prev_info = ("tbl", cur, None)
-                break
-            if cur.tag == qn("w:p"):
-                pp = Paragraph(cur, doc)
-                if pp.text.strip() or _has_image(pp):
-                    prev_info = ("p", cur, pp)
-                    break
-        next_info = None
-        for j in range(i + 1, len(elements)):
-            cur = elements[j]
-            if cur.tag == qn("w:tbl"):
-                next_info = ("tbl", cur, None)
-                break
-            if cur.tag == qn("w:p"):
-                pp = Paragraph(cur, doc)
-                if pp.text.strip() or _has_image(pp):
-                    next_info = ("p", cur, pp)
-                    break
-        pk = kind_of_entry(prev_info)
-        nk = kind_of_entry(next_info)
-        if (pk in ("image", "table") and nk == "caption") or \
-           (nk in ("image", "table") and pk == "caption"):
-            to_remove.append(el)
+        j = i
+        while j < n and _block_kind(children[j], doc) == "empty":
+            j += 1
+        prev_kind = None
+        k = i - 1
+        while k >= 0 and _block_kind(children[k], doc) == "empty":
+            k -= 1
+        if k >= 0:
+            prev_kind = _block_kind(children[k], doc)
+        next_kind = _block_kind(children[j], doc) if j < n else None
+        if (prev_kind in ("image", "table") and next_kind == "caption") or \
+           (prev_kind == "caption" and next_kind in ("image", "table")):
+            for x in range(i, j):
+                to_remove.append(children[x])
+        i = j
     for el in to_remove:
         parent = el.getparent()
         if parent is not None:
             parent.remove(el)
 
 
+def _remove_empty_paragraphs_around_captions(doc):
+    for container in _iter_containers(doc):
+        try:
+            _process_container_empties(container, doc)
+        except Exception:
+            pass
+
+
+def _equalize_caption_spacing(doc):
+    if CAPTION_GAP_PT is None:
+        return
+    for container in _iter_containers(doc):
+        try:
+            children = [c for c in container if c.tag in (qn("w:p"), qn("w:tbl"))]
+            for i, child in enumerate(children):
+                if _block_kind(child, doc) != "caption":
+                    continue
+                j = i - 1
+                while j >= 0 and _block_kind(children[j], doc) == "empty":
+                    j -= 1
+                if j < 0:
+                    continue
+                if _block_kind(children[j], doc) not in ("image", "table"):
+                    continue
+                _force_space(child, before=CAPTION_GAP_PT)
+                if children[j].tag == qn("w:p"):
+                    _force_space(children[j], after=0)
+        except Exception:
+            pass
+
+
+def _ensure_empty_paragraph_after_captions(doc):
+    for container in _iter_containers(doc):
+        try:
+            ch = [c for c in container if c.tag in (qn("w:p"), qn("w:tbl"))]
+            for i, c in enumerate(ch):
+                if _block_kind(c, doc) != "caption":
+                    continue
+                j = i - 1
+                while j >= 0 and _block_kind(ch[j], doc) == "empty":
+                    j -= 1
+                if j < 0 or _block_kind(ch[j], doc) not in ("image", "table"):
+                    continue
+                if i + 1 >= len(ch) or _block_kind(ch[i + 1], doc) != "empty":
+                    c.addnext(OxmlElement("w:p"))
+        except Exception:
+            pass
+
+
+# ============================================================
+# UNIFORMNOST OPISA, NASLOVA, POLJA
+# ============================================================
+def _is_body_caption(p_el):
+    if p_el.tag != qn("w:p") or _is_toc_paragraph(p_el):
+        return False
+    if p_el.findall(".//" + qn("w:drawing")) or p_el.findall(".//" + qn("w:pict")):
+        return False
+    text = "".join(t.text or "" for t in p_el.iter(qn("w:t"))).strip()
+    return bool(text and CAPTION_RE.match(text) and "\t" not in text)
+
+
+def _caption_paragraphs(doc):
+    return [p for p in doc.element.body.iter(qn("w:p")) if _is_body_caption(p)]
+
+
+def _normalize_captions(doc):
+    """Isti izgled svih opisa: podebljanje prema CAPTION_BOLD i separator 'Table N: Tekst'."""
+    for p_el in _caption_paragraphs(doc):
+        if CAPTION_BOLD is not None:
+            for r_el in p_el.iter(qn("w:r")):
+                rPr = r_el.find(qn("w:rPr"))
+                if rPr is None:
+                    rPr = OxmlElement("w:rPr")
+                    r_el.insert(0, rPr)
+                for tag in (qn("w:b"), qn("w:bCs")):
+                    for el in rPr.findall(tag):
+                        rPr.remove(el)
+                if CAPTION_BOLD:
+                    for tag in ("w:b", "w:bCs"):
+                        rPr.append(OxmlElement(tag))
+        if not NORMALIZE_CAPTIONS:
+            continue
+        # tekst nakon SEQ polja (broja) spoji u jedan w:t: ': Opis'
+        fld_end = None
+        in_seq = False
+        for r_el in p_el.iter(qn("w:r")):
+            instr = r_el.find(qn("w:instrText"))
+            if instr is not None and "SEQ" in (instr.text or ""):
+                in_seq = True
+            fc = r_el.find(qn("w:fldChar"))
+            if in_seq and fc is not None and fc.get(qn("w:fldCharType")) == "end":
+                fld_end = r_el
+                break
+        if fld_end is None:
+            continue
+        after = []
+        for r_el in p_el.iter(qn("w:r")):
+            if after or r_el is fld_end:
+                if r_el is not fld_end:
+                    after.append(r_el)
+                elif not after:
+                    after.append(None)
+        ts = [t for r_el in after if r_el is not None for t in r_el.findall(qn("w:t"))]
+        if not ts:
+            continue
+        joined = "".join(t.text or "" for t in ts)
+        new = re.sub(r"\s{2,}", " ", re.sub(r"^\s*:\s*", ": ", joined)).rstrip()
+        if not new.startswith(": "):
+            new = ": " + new.lstrip(" :")
+        ts[0].text = new
+        ts[0].set("{http://www.w3.org/XML/1998/namespace}space", "preserve")
+        for t in ts[1:]:
+            r_el = t.getparent()
+            r_el.remove(t)
+            if not [c for c in r_el if c.tag != qn("w:rPr")]:
+                r_el.getparent().remove(r_el)
+
+
+def _set_keep_next(p_el):
+    pPr = p_el.find(qn("w:pPr"))
+    if pPr is None:
+        pPr = OxmlElement("w:pPr")
+        p_el.insert(0, pPr)
+    if pPr.find(qn("w:keepNext")) is None:
+        kn = OxmlElement("w:keepNext")
+        ps = pPr.find(qn("w:pStyle"))
+        if ps is not None:
+            ps.addnext(kn)
+        else:
+            pPr.insert(0, kn)
+
+
+def _keep_captions_with_objects(doc):
+    """Slika (ili zadnji red tablice) ostaje na istoj stranici kao opis ispod nje."""
+    if not KEEP_CAPTION_WITH_OBJECT:
+        return
+    for p_el in _caption_paragraphs(doc):
+        prev = p_el.getprevious()
+        while prev is not None and prev.tag == qn("w:p") and _block_kind(prev, doc) == "empty":
+            _set_keep_next(prev)
+            prev = prev.getprevious()
+        if prev is None:
+            continue
+        if prev.tag == qn("w:tbl"):
+            rows = prev.findall(qn("w:tr"))
+            if rows:
+                for cp in rows[-1].iter(qn("w:p")):
+                    _set_keep_next(cp)
+        elif prev.tag == qn("w:p") and _block_kind(prev, doc) == "image":
+            _set_keep_next(prev)
+
+
+def _strip_heading_whitespace(doc):
+    """' ONL Environment ...' / 'Network Infrastructure ' -> bez razmaka na rubovima."""
+    for p_el in doc.element.body.iter(qn("w:p")):
+        if not _is_heading(Paragraph(p_el, doc)):
+            continue
+        ts = [t for t in p_el.iter(qn("w:t")) if t.text]
+        if ts:
+            ts[0].text = ts[0].text.lstrip()
+            ts[-1].text = ts[-1].text.rstrip()
+
+
+def _set_update_fields_on_open(doc):
+    """Word pri otvaranju pita za azuriranje polja (sadrzaj, popis tablica/slika, brojevi stranica)."""
+    if not UPDATE_FIELDS_ON_OPEN:
+        return
+    settings = doc.settings.element
+    for el in settings.findall(qn("w:updateFields")):
+        settings.remove(el)
+    uf = OxmlElement("w:updateFields")
+    uf.set(qn("w:val"), "true")
+    settings.append(uf)
+
+
+# ============================================================
+# BODY FORMATIRANJE
+# ============================================================
 def _format_body(doc):
     counter = 0
     prev_list_level = None
@@ -920,9 +1319,13 @@ def _format_body(doc):
 
     for el in doc.element.body:
         if el.tag == qn("w:p"):
-            if _has_page_break_before(el):
+            if _has_page_break_before(el) or _has_any_section_break(el):
                 counter += 1
             if counter >= SKIP_PAGES:
+                if _is_toc_paragraph(el):
+                    counter += _inline_page_breaks(el)
+                    prev_p_el = el
+                    continue
                 p = Paragraph(el, doc)
                 lvl = _list_info(p)
                 has_img = _has_image(p)
@@ -939,42 +1342,20 @@ def _format_body(doc):
                     elif prev_elem_was_table and TABLE_ALIGNMENT is not None:
                         force_align = TABLE_ALIGNMENT
                 inherit = None
-                if lvl is None and not is_heading and not has_img and has_text and not is_caption:
+                if INHERIT_LIST_LEVEL and lvl is None and not is_heading and not has_img and has_text and not is_caption:
                     if prev_list_level is not None:
                         inherit = prev_list_level
-
                 is_primary_numbered = False
                 is_nested_list_item = False
                 if lvl is not None and not is_heading and not is_caption:
                     is_primary_numbered, is_nested_list_item = _classify_list_item(doc, p)
-                    if DEBUG_LISTS:
-                        num_id_dbg, ilvl_dbg = _get_paragraph_num_info(p)
-                        if num_id_dbg is not None:
-                            fmt_dbg, txt_dbg = _get_num_info(doc, num_id_dbg, ilvl_dbg)
-                        else:
-                            fmt_dbg, txt_dbg = (None, None)
-                        print(
-                            f"    [list] lvl={lvl} fmt={fmt_dbg!r} text={txt_dbg!r} "
-                            f"primary={is_primary_numbered} nested={is_nested_list_item} "
-                            f"run_min_num_lvl={list_run_min_numbered_lvl} "
-                            f"prev_extra={prev_list_extra_indent} "
-                            f"content={text_stripped[:50]!r}",
-                            flush=True,
-                        )
-
                 extra_indent = 0
                 if is_nested_list_item and list_run_min_numbered_lvl is not None:
                     extra_indent = NESTED_BULLET_EXTRA_INDENT
                 elif inherit is not None:
                     extra_indent = prev_list_extra_indent
-
-                _format_paragraph(
-                    p,
-                    inherit_list_level=inherit,
-                    force_alignment=force_align,
-                    extra_indent_cm=extra_indent,
-                )
-
+                _format_paragraph(p, inherit_list_level=inherit, force_alignment=force_align,
+                                  extra_indent_cm=extra_indent)
                 if is_primary_numbered:
                     if list_run_min_numbered_lvl is None or lvl < list_run_min_numbered_lvl:
                         list_run_min_numbered_lvl = lvl
@@ -991,15 +1372,14 @@ def _format_body(doc):
                 elif has_text and inherit is None:
                     list_run_min_numbered_lvl = None
                     prev_list_extra_indent = 0
-
                 if has_img:
                     if prev_p_el is not None:
-                        _ensure_space_after(prev_p_el, IMAGE_SPACING_BEFORE)
-                    _ensure_space_after(el, IMAGE_SPACING_AFTER)
+                        _ensure_space(prev_p_el, after=IMAGE_SPACING_BEFORE)
+                    _ensure_space(el, after=IMAGE_SPACING_AFTER)
                 elif prev_was_image:
-                    _ensure_space_before(el, IMAGE_SPACING_AFTER)
+                    _ensure_space(el, before=IMAGE_SPACING_AFTER)
                 if prev_elem_was_table:
-                    _ensure_space_before(el, TABLE_SPACING_AFTER)
+                    _ensure_space(el, before=TABLE_SPACING_AFTER)
                 if is_heading:
                     prev_list_level = None
                     prev_was_image = False
@@ -1015,17 +1395,18 @@ def _format_body(doc):
                 elif has_text:
                     prev_was_image = False
                     prev_elem_was_table = False
+                    prev_list_level = None
                 prev_p_el = el
             counter += _inline_page_breaks(el)
         elif el.tag == qn("w:tbl"):
             if counter >= SKIP_PAGES:
                 if prev_p_el is not None:
-                    _ensure_space_after(prev_p_el, TABLE_SPACING_BEFORE)
+                    _ensure_space(prev_p_el, after=TABLE_SPACING_BEFORE)
                 nxt = el.getnext()
                 while nxt is not None and nxt.tag != qn("w:p"):
                     nxt = nxt.getnext()
                 if nxt is not None:
-                    _ensure_space_before(nxt, TABLE_SPACING_AFTER)
+                    _ensure_space(nxt, before=TABLE_SPACING_AFTER)
                 prev_elem_was_table = True
                 prev_was_image = False
                 prev_list_level = None
@@ -1033,8 +1414,9 @@ def _format_body(doc):
                 prev_list_extra_indent = 0
 
 
-# ---------- WORD COM: slika + caption na istoj stranici ----------
-
+# ============================================================
+# WORD COM FIX
+# ============================================================
 def _word_fix_image_caption(path):
     if not ENSURE_IMAGE_CAPTION_SAME_PAGE:
         return
@@ -1095,22 +1477,32 @@ def _word_fix_image_caption(path):
         pythoncom.CoUninitialize()
 
 
+# ============================================================
+# MAIN
+# ============================================================
 def process_file(path_in, path_out):
     _num_info_cache.clear()
     doc = Document(str(path_in))
     _disable_track_changes(doc)
+    _apply_font_everywhere(doc)
     split = _isolate_skip_pages(doc)
     _apply_margins(doc, skip_first=split)
     _fix_header_footer_width(doc)
     _apply_header_indent(doc)
     _clean_table_styles(doc)
     _fix_numbering_indents(doc)
-    _remove_empty_paragraphs_around_captions(doc)
     _format_body(doc)
     _format_all_tables(doc)
     _shrink_wide_tables(doc)
     _resize_and_border_images(doc)
+    _remove_empty_paragraphs_around_captions(doc)
     _center_images_and_captions(doc)
+    _equalize_caption_spacing(doc)
+    _ensure_empty_paragraph_after_captions(doc)
+    _normalize_captions(doc)
+    _keep_captions_with_objects(doc)
+    _strip_heading_whitespace(doc)
+    _set_update_fields_on_open(doc)
     doc.save(str(path_out))
     _word_fix_image_caption(path_out)
 
