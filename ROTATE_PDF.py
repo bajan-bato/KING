@@ -3,10 +3,12 @@
 PDF Rotator Gallery – manually select files to rotate, then export.
 Recursively finds PDFs in all subfolders of FOLDER.
 When exporting, ALL files are copied to OUTPUT_FOLDER, but only selected ones are rotated.
+Click on a card = 180°. Buttons on the card: ↺ 90 (left), ↻ 90 (right), 180, 0 (reset).
 Usage: python pdf_rotator_gallery.py
 """
 
 import os
+import shutil
 import base64
 import webbrowser
 import threading
@@ -18,7 +20,7 @@ from PIL import Image
 from PyPDF2 import PdfReader, PdfWriter
 
 # ========== CONFIGURATION ==========
-FOLDER = r"out/ELU/4. G2 Multifunkcionalni sustav za udaljeno spajanje 16. 9"                 # folder containing original PDFs (can contain subfolders)
+FOLDER = r"in/ELU Osijek"                 # folder containing original PDFs (can contain subfolders)
 OUTPUT_FOLDER = "rotated"       # folder for output copies (same subfolder structure)
 PORT = 5000
 # ===================================
@@ -40,12 +42,12 @@ def get_thumbnail_base64(pdf_path, size=(200, 200)):
         print(f"Error making thumbnail for {pdf_path}: {e}")
         return None
 
-def rotate_pdf_file(src, dst):
-    """Rotate all pages of a PDF by 180° and save to dst."""
+def rotate_pdf_file(src, dst, angle=180):
+    """Rotate all pages of a PDF by angle (90 = clockwise, 270 = counter-clockwise) and save to dst."""
     reader = PdfReader(src)
     writer = PdfWriter()
     for page in reader.pages:
-        page.rotate(180)
+        page.rotate(angle)
         writer.add_page(page)
     with open(dst, "wb") as f:
         writer.write(f)
@@ -87,76 +89,103 @@ def gallery():
             .gallery { display: flex; flex-wrap: wrap; gap: 20px; }
             .card { width: 220px; background: white; border-radius: 8px; box-shadow: 0 2px 5px rgba(0,0,0,0.1); padding: 10px; text-align: center; cursor: pointer; transition: transform 0.1s; }
             .card.selected { background: #ffebee; border: 2px solid #f44336; }
-            .card img { max-width: 200px; max-height: 200px; border: 1px solid #ddd; border-radius: 4px; }
+            .thumb { width: 200px; height: 200px; display: flex; align-items: center; justify-content: center; margin: 0 auto; }
+            .card img { max-width: 200px; max-height: 200px; border: 1px solid #ddd; border-radius: 4px; transition: transform 0.2s; }
+            .rot { margin-top: 6px; display: flex; gap: 4px; justify-content: center; }
+            .rot button { padding: 3px 8px; margin: 0; font-size: 13px; }
+            .angle { font-weight: bold; color: #c62828; font-size: 13px; min-height: 16px; }
             .filename { font-size: 12px; margin-top: 8px; word-break: break-all; color: #555; }
             .status { margin-top: 20px; font-style: italic; }
         </style>
     </head>
     <body>
         <h1>PDF Rotator Gallery (recursive)</h1>
-        <p>Click on a PDF to mark it for rotation (red border). Use the buttons below to select all or clear. Export will copy ALL files, rotating only selected ones.</p>
+        <p>Click on a PDF to rotate it 180° (red border). Use ↺ 90 / ↻ 90 on the card for files that are turned by 90°; 0 resets. Export will copy ALL files, rotating only selected ones.</p>
         <div class="toolbar">
-            <button id="rotateAllBtn" class="primary">Rotate all</button>
+            <button id="rotateAllBtn" class="primary">Rotate all 180°</button>
             <button id="clearAllBtn">Clear all</button>
             <button id="exportBtn" class="danger">Export all (selected rotated)</button>
         </div>
         <div class="gallery" id="gallery">
             {% for card in cards %}
             <div class="card" data-filename="{{ card.name }}">
+                <div class="thumb">
                 {% if card.thumb %}
                 <img src="data:image/jpeg;base64,{{ card.thumb }}" alt="{{ card.name }}">
                 {% else %}
                 <div style="width:200px; height:200px; background:#eee; display:flex; align-items:center; justify-content:center;">No preview</div>
                 {% endif %}
+                </div>
+                <div class="rot">
+                    <button data-d="-90" title="90° ulijevo">↺ 90</button>
+                    <button data-d="90" title="90° udesno">↻ 90</button>
+                    <button data-d="180" title="180°">180</button>
+                    <button data-d="0" title="Bez rotacije">0</button>
+                </div>
+                <div class="angle"></div>
                 <div class="filename">{{ card.name }}</div>
             </div>
             {% endfor %}
         </div>
         <div class="status" id="status"></div>
         <script>
-            let selected = new Set();
+            const angles = new Map();   // filename -> 90 | 180 | 270
             const cards = document.querySelectorAll('.card');
             const statusDiv = document.getElementById('status');
 
+            function setAngle(fname, deg) {
+                deg = ((deg % 360) + 360) % 360;
+                if (deg === 0) angles.delete(fname); else angles.set(fname, deg);
+            }
+
+            function label(deg) {
+                return deg === 0 ? '' : (deg === 90 ? '↻ 90°' : (deg === 270 ? '↺ 90°' : '180°'));
+            }
+
             function updateUI() {
+                const counts = {90: 0, 180: 0, 270: 0};
                 cards.forEach(card => {
                     const fname = card.getAttribute('data-filename');
-                    if (selected.has(fname)) {
-                        card.classList.add('selected');
-                    } else {
-                        card.classList.remove('selected');
-                    }
+                    const deg = angles.get(fname) || 0;
+                    card.classList.toggle('selected', deg !== 0);
+                    const img = card.querySelector('img');
+                    if (img) img.style.transform = 'rotate(' + deg + 'deg)';
+                    card.querySelector('.angle').innerText = label(deg);
+                    if (deg) counts[deg]++;
                 });
-                statusDiv.innerText = `Selected: ${selected.size} file(s)`;
+                statusDiv.innerText = 'Selected: ' + angles.size + ' file(s)  (180°: ' + counts[180] +
+                    ', ↻ 90°: ' + counts[90] + ', ↺ 90°: ' + counts[270] + ')';
             }
 
             cards.forEach(card => {
-                card.addEventListener('click', (e) => {
-                    const fname = card.getAttribute('data-filename');
-                    if (selected.has(fname)) {
-                        selected.delete(fname);
-                    } else {
-                        selected.add(fname);
-                    }
+                const fname = card.getAttribute('data-filename');
+                card.addEventListener('click', () => {
+                    setAngle(fname, angles.get(fname) === 180 ? 0 : 180);
                     updateUI();
+                });
+                card.querySelectorAll('.rot button').forEach(btn => {
+                    btn.addEventListener('click', (e) => {
+                        e.stopPropagation();
+                        const d = parseInt(btn.getAttribute('data-d'), 10);
+                        if (d === 0 || d === 180) setAngle(fname, d);
+                        else setAngle(fname, (angles.get(fname) || 0) + d);
+                        updateUI();
+                    });
                 });
             });
 
             document.getElementById('rotateAllBtn').addEventListener('click', () => {
-                cards.forEach(card => {
-                    const fname = card.getAttribute('data-filename');
-                    selected.add(fname);
-                });
+                cards.forEach(card => setAngle(card.getAttribute('data-filename'), 180));
                 updateUI();
             });
 
             document.getElementById('clearAllBtn').addEventListener('click', () => {
-                selected.clear();
+                angles.clear();
                 updateUI();
             });
 
             document.getElementById('exportBtn').addEventListener('click', async () => {
-                const fileList = Array.from(selected);
+                const fileList = Object.fromEntries(angles);
                 statusDiv.innerText = 'Exporting all files... please wait.';
                 try {
                     const response = await fetch('/export', {
@@ -187,7 +216,10 @@ def gallery():
 def export():
     """Copy ALL PDFs to OUTPUT_FOLDER preserving structure. Rotate selected ones; copy others unchanged."""
     data = request.get_json()
-    files_to_rotate = set(data.get('files', []))  # relative paths of selected files
+    files = data.get('files', {})
+    if isinstance(files, list):                       # stari format: lista = 180°
+        files = {f: 180 for f in files}
+    files_to_rotate = {k: int(v) % 360 for k, v in files.items() if int(v) % 360 in (90, 180, 270)}
 
     input_dir = Path(FOLDER)
     output_dir = Path(OUTPUT_FOLDER)
@@ -211,7 +243,7 @@ def export():
         if rel_str in files_to_rotate:
             # Rotiraj
             try:
-                rotate_pdf_file(src, dst)
+                rotate_pdf_file(src, dst, files_to_rotate[rel_str])
                 rotated_count += 1
             except Exception as e:
                 errors.append(f"Rotation failed for {rel_str}: {str(e)}")
@@ -224,7 +256,6 @@ def export():
         else:
             # Samo kopiraj
             try:
-                import shutil
                 shutil.copy2(src, dst)
                 copied_count += 1
             except Exception as e:

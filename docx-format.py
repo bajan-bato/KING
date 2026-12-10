@@ -10,6 +10,7 @@ from docx.oxml.ns import qn
 from docx.shared import Cm, Pt
 from docx.table import Table
 from docx.text.paragraph import Paragraph
+from docx.text.run import Run
 
 # ============================================================
 # CONFIG
@@ -55,6 +56,13 @@ NORMALIZE_CAPTIONS = True      # "Table 4:Text" / "Table 48:  Text" -> "Table 4:
 KEEP_CAPTION_WITH_OBJECT = True  # keepNext: slika/zadnji red tablice ostaje na istoj stranici kao opis
 UPDATE_FIELDS_ON_OPEN = True   # Word pri otvaranju ponudi azuriranje sadrzaja i popisa tablica/slika
 ENSURE_IMAGE_CAPTION_SAME_PAGE = False  # stari COM nacin (spor); zamijenjen s KEEP_CAPTION_WITH_OBJECT
+TABLE_CELL_ALIGNMENT = "left"  # tekst u celijama (centrirane celije ostaju centrirane); None = ne diraj
+TABLE_CELL_SPACING_BEFORE = 2  # isti razmak u svim celijama (pt); None = ne diraj
+TABLE_CELL_SPACING_AFTER = 2
+HEADING_NUMBER_POS_CM = 1.5    # broj naslova (1., 6.1., 6.1.1.) od lijeve margine
+HEADING_TEXT_POS_CM = 3.0      # tekst naslova od lijeve margine - isto za sve razine
+DEFAULT_FONT_SIZE_PT = 11    # zadana velicina dokumenta (opisi, celije tablica bez stila...)
+NORMALIZE_FONT_SIZES = True    # makni rucno zadane velicine u tekstu i tablicama (npr. 10 pt kopirano s weba)
 SYMBOL_FONTS = ("symbol", "wingdings", "webdings", "courier new")  # fontovi koje ne mijenjamo (bulleti)
 FONT_NAME = "CorpoS"
 FONT_SIZE = None
@@ -80,6 +88,9 @@ HEADING_ALIGNMENT = "left"
 IN_DIR = Path("in")
 OUT_DIR = Path("out")
 CAPTION_RE = re.compile(r"^(?:Figure|Fig\.?|Table)\s+\d+", re.IGNORECASE)
+CAPTION_SEPARATOR = " - "      # STANDARD za sve dokumente (najcesci u LLD-u); "auto" = najcesci u dokumentu
+CAPTION_MISSING_TEXT = "[NEDOSTAJE OPIS]"  # upise se u opis bez teksta (npr. 'Table 70 -'); word-check.py ga prijavi
+CAPTION_MISSING_HIGHLIGHT = "yellow"      # oznaci tekst u Wordu; None = bez oznake
 CAPTION_ONLY_RE = re.compile(r"^(?:Figure|Fig\.?|Slika)\s*\d+", re.IGNORECASE)
 
 EMU_PER_TWIP = 635
@@ -112,6 +123,21 @@ def _inline_page_breaks(p_el):
 def _has_image(p):
     return any(r._element.findall(".//" + qn("w:drawing")) or r._element.findall(".//" + qn("w:pict"))
                for r in p.runs)
+
+
+def _is_caption_el(p_el, text=None):
+    """Opis = tekst 'Table/Figure N...' I SEQ polje (broj). Recenice poput 'Figure 1 shows ...'
+    (s REF poljem ili obicnim tekstom) nisu opisi."""
+    if p_el is None or p_el.tag != qn("w:p"):
+        return False
+    if text is None:
+        text = "".join(t.text or "" for t in p_el.iter(qn("w:t"))).strip()
+    if not (text and CAPTION_RE.match(text)):
+        return False
+    if any("SEQ" in (i.text or "") for i in p_el.iter(qn("w:instrText"))):
+        return True
+    # Word nakon azuriranja polja sprema broj kao <w:fldSimple w:instr=" SEQ Table ...">
+    return any("SEQ" in (f.get(qn("w:instr")) or "") for f in p_el.iter(qn("w:fldSimple")))
 
 
 def _is_heading_style_id(style_id):
@@ -239,6 +265,77 @@ def _set_rFonts(rPr, name):
         rPr.insert(0, rFonts)
     for attr in ("w:ascii", "w:hAnsi", "w:eastAsia", "w:cs"):
         rFonts.set(qn(attr), name)
+    # theme atributi (npr. minorHAnsi = Calibri) imaju prednost pred w:ascii -> makni ih
+    for attr in ("w:asciiTheme", "w:hAnsiTheme", "w:eastAsiaTheme", "w:cstheme"):
+        if rFonts.get(qn(attr)) is not None:
+            del rFonts.attrib[qn(attr)]
+
+
+def _set_document_defaults(doc):
+    """Zadani font/velicina dokumenta i font svih stilova = FONT_NAME, da tekst bez izravnog
+    formatiranja (npr. sadrzaj nakon azuriranja, celije tablica, opisi) ne ispadne u Times New Roman."""
+    styles = doc.styles.element
+    dd = styles.find(qn("w:docDefaults"))
+    if dd is None:
+        dd = OxmlElement("w:docDefaults")
+        styles.insert(0, dd)
+    rpd = dd.find(qn("w:rPrDefault"))
+    if rpd is None:
+        rpd = OxmlElement("w:rPrDefault")
+        dd.insert(0, rpd)
+    rPr = rpd.find(qn("w:rPr"))
+    if rPr is None:
+        rPr = OxmlElement("w:rPr")
+        rpd.append(rPr)
+    if FONT_NAME is not None:
+        _set_rFonts(rPr, FONT_NAME)
+    if DEFAULT_FONT_SIZE_PT is not None:
+        for tag in ("w:sz", "w:szCs"):
+            el = rPr.find(qn(tag))
+            if el is None:
+                el = OxmlElement(tag)
+                rPr.append(el)
+            el.set(qn("w:val"), str(int(DEFAULT_FONT_SIZE_PT * 2)))
+    if FONT_NAME is None:
+        return
+    for style in styles.findall(qn("w:style")):
+        rFonts = style.find(qn("w:rPr") + "/" + qn("w:rFonts"))
+        if rFonts is None:
+            continue
+        name = (rFonts.get(qn("w:ascii")) or rFonts.get(qn("w:hAnsi")) or "").lower()
+        if name.startswith(SYMBOL_FONTS):
+            continue
+        _set_rFonts(style.find(qn("w:rPr")), FONT_NAME)
+
+
+def _normalize_font_sizes(doc):
+    """Tekst i celije tablica (bez naslova, sadrzaja i naslovne stranice) dobivaju istu velicinu:
+    makne izravno zadane velicine pa vrijedi stil / DEFAULT_FONT_SIZE_PT."""
+    if not NORMALIZE_FONT_SIZES or DEFAULT_FONT_SIZE_PT is None:
+        return
+    started = False
+    for p_el in doc.element.body.iter(qn("w:p")):
+        p = Paragraph(p_el, doc)
+        if not started:
+            started = _is_heading(p)
+            if not started:
+                continue
+        if _is_heading(p) or _is_toc_paragraph(p_el):
+            continue
+        sn = (p.style.name or "") if p.style is not None else ""
+        if sn.lower().startswith(("toc", "table of figures", "title")):
+            continue
+        # izravno postavi DEFAULT_FONT_SIZE_PT (stilovi imaju razlicite velicine: Normal 12, List Paragraph 10...)
+        for r_el in p_el.iter(qn("w:r")):
+            if r_el.find(qn("w:t")) is None:
+                continue
+            Run(r_el, p).font.size = Pt(DEFAULT_FONT_SIZE_PT)
+            rPr = r_el.find(qn("w:rPr"))
+            szcs = rPr.find(qn("w:szCs"))
+            if szcs is None:
+                szcs = OxmlElement("w:szCs")
+                rPr.find(qn("w:sz")).addnext(szcs)
+            szcs.set(qn("w:val"), str(int(DEFAULT_FONT_SIZE_PT * 2)))
 
 
 def _is_symbol_only_run(r_el):
@@ -710,7 +807,7 @@ def _center_images_and_captions(doc):
             has_img = bool(p_el.findall(".//" + qn("w:drawing"))) or bool(p_el.findall(".//" + qn("w:pict")))
             text = "".join(t.text or "" for t in p_el.iter(qn("w:t"))).strip()
             has_br = bool(p_el.findall(".//" + qn("w:br")))
-            is_caption = bool(text and CAPTION_RE.match(text) and not has_br)
+            is_caption = bool(_is_caption_el(p_el, text) and not has_br)
             if has_img or is_caption:
                 _force_center_paragraph(p_el, doc)
         counter += _inline_page_breaks(p_el)
@@ -809,6 +906,26 @@ def _format_table(t):
                 break
         if not inserted:
             tblPr.append(tblInd)
+
+
+def _format_table_cells(doc):
+    """Isti razmak i poravnanje teksta u svim celijama tablica (obostrano poravnanje u uskim
+    celijama razvlaci rijeci; razmaci su bili 0/0, 0/3, 3/3, 5/5... ovisno o izvoru teksta)."""
+    for tbl in doc.element.body.iter(qn("w:tbl")):
+        for p_el in tbl.iter(qn("w:p")):
+            p = Paragraph(p_el, doc)
+            pf = p.paragraph_format
+            if TABLE_CELL_SPACING_BEFORE is not None:
+                pf.space_before = Pt(TABLE_CELL_SPACING_BEFORE)
+            if TABLE_CELL_SPACING_AFTER is not None:
+                pf.space_after = Pt(TABLE_CELL_SPACING_AFTER)
+            if TABLE_CELL_ALIGNMENT is None or p_el.findall(".//" + qn("w:drawing")):
+                continue
+            al, st = p.alignment, p.style
+            while al is None and st is not None:
+                al, st = st.paragraph_format.alignment, st.base_style
+            if al not in (WD_ALIGN_PARAGRAPH.CENTER, WD_ALIGN_PARAGRAPH.RIGHT):
+                pf.alignment = _align(TABLE_CELL_ALIGNMENT)
 
 
 def _format_all_tables(doc):
@@ -963,8 +1080,10 @@ def _fit_table_to_width(tbl_el, target_twips):
         new_widths.append(new_w)
     diff = avail - sum(new_widths)
     if new_widths:
-        new_widths[-1] = max(200, new_widths[-1] + diff)
-        cols[-1].set(qn("w:w"), str(new_widths[-1]))
+        # razliku (zaokruzivanje / min. sirina 200) skine ili doda najsiri stupac, da tablica bude tocno avail
+        k = max(range(len(new_widths)), key=lambda i: new_widths[i])
+        new_widths[k] = max(200, new_widths[k] + diff)
+        cols[k].set(qn("w:w"), str(new_widths[k]))
     for tr in tbl_el.findall(qn("w:tr")):
         for tc in tr.findall(qn("w:tc")):
             tcPr = tc.find(qn("w:tcPr"))
@@ -1069,7 +1188,7 @@ def _block_kind(el, doc):
         return "image"
     text = "".join(t.text or "" for t in el.iter(qn("w:t"))).strip()
     if text:
-        return "caption" if CAPTION_RE.match(text) else "other"
+        return "caption" if _is_caption_el(el, text) else "other"
     if has_sect or has_pbb:
         return "other"
     return "empty"
@@ -1188,16 +1307,61 @@ def _is_body_caption(p_el):
     if p_el.findall(".//" + qn("w:drawing")) or p_el.findall(".//" + qn("w:pict")):
         return False
     text = "".join(t.text or "" for t in p_el.iter(qn("w:t"))).strip()
-    return bool(text and CAPTION_RE.match(text) and "\t" not in text)
+    return bool(_is_caption_el(p_el, text) and "\t" not in text)
 
 
 def _caption_paragraphs(doc):
     return [p for p in doc.element.body.iter(qn("w:p")) if _is_body_caption(p)]
 
 
+_SEP_RE = re.compile(r"^\s*(:|\.|-|–|—)?\s*")
+
+
+def _caption_tail_runs(p_el):
+    """w:t elementi iza SEQ polja (broja) u opisu."""
+    fld_end, in_seq = None, False
+    for r_el in p_el.iter(qn("w:r")):
+        instr = r_el.find(qn("w:instrText"))
+        if instr is not None and "SEQ" in (instr.text or ""):
+            in_seq = True
+        fc = r_el.find(qn("w:fldChar"))
+        if in_seq and fc is not None and fc.get(qn("w:fldCharType")) == "end":
+            fld_end = r_el
+            break
+    if fld_end is None:
+        # broj kao <w:fldSimple w:instr=" SEQ ..."> (dokument koji je Word vec spremio)
+        fs = next((f for f in p_el.iter(qn("w:fldSimple")) if "SEQ" in (f.get(qn("w:instr")) or "")), None)
+        if fs is None:
+            return []
+        inside = set(fs.iter(qn("w:r")))
+        runs = list(p_el.iter(qn("w:r")))
+        last_inside = max(i for i, r in enumerate(runs) if r in inside) if inside else -1
+        if last_inside < 0:
+            return []
+        return [t for r_el in runs[last_inside + 1:] for t in r_el.findall(qn("w:t"))]
+    runs = list(p_el.iter(qn("w:r")))
+    return [t for r_el in runs[runs.index(fld_end) + 1:] for t in r_el.findall(qn("w:t"))]
+
+
+def _caption_separator(doc, caps):
+    if CAPTION_SEPARATOR != "auto":
+        return CAPTION_SEPARATOR
+    seps = {":": ": ", ".": ": ", "-": " - ", "–": " – ", "—": " – "}
+    cnt = {}
+    for p_el in caps:
+        joined = "".join(t.text or "" for t in _caption_tail_runs(p_el))
+        m = _SEP_RE.match(joined)
+        if m and m.group(1):
+            s = seps[m.group(1)]
+            cnt[s] = cnt.get(s, 0) + 1
+    return max(cnt, key=cnt.get) if cnt else ": "
+
+
 def _normalize_captions(doc):
-    """Isti izgled svih opisa: podebljanje prema CAPTION_BOLD i separator 'Table N: Tekst'."""
-    for p_el in _caption_paragraphs(doc):
+    """Isti izgled svih opisa: podebljanje prema CAPTION_BOLD i isti separator iza broja."""
+    caps = _caption_paragraphs(doc)
+    sep = _caption_separator(doc, caps)
+    for p_el in caps:
         if CAPTION_BOLD is not None:
             for r_el in p_el.iter(qn("w:r")):
                 rPr = r_el.find(qn("w:rPr"))
@@ -1212,33 +1376,18 @@ def _normalize_captions(doc):
                         rPr.append(OxmlElement(tag))
         if not NORMALIZE_CAPTIONS:
             continue
-        # tekst nakon SEQ polja (broja) spoji u jedan w:t: ': Opis'
-        fld_end = None
-        in_seq = False
-        for r_el in p_el.iter(qn("w:r")):
-            instr = r_el.find(qn("w:instrText"))
-            if instr is not None and "SEQ" in (instr.text or ""):
-                in_seq = True
-            fc = r_el.find(qn("w:fldChar"))
-            if in_seq and fc is not None and fc.get(qn("w:fldCharType")) == "end":
-                fld_end = r_el
-                break
-        if fld_end is None:
-            continue
-        after = []
-        for r_el in p_el.iter(qn("w:r")):
-            if after or r_el is fld_end:
-                if r_el is not fld_end:
-                    after.append(r_el)
-                elif not after:
-                    after.append(None)
-        ts = [t for r_el in after if r_el is not None for t in r_el.findall(qn("w:t"))]
+        first_t = next((t for t in p_el.iter(qn("w:t")) if t.text), None)
+        if first_t is not None and first_t.text != first_t.text.lstrip():
+            first_t.text = first_t.text.lstrip()     # ' Table 99 - ...' -> 'Table 99 - ...'
+        # tekst nakon SEQ polja (broja) spoji u jedan w:t: '<sep>Opis'
+        ts = _caption_tail_runs(p_el)
         if not ts:
             continue
         joined = "".join(t.text or "" for t in ts)
-        new = re.sub(r"\s{2,}", " ", re.sub(r"^\s*:\s*", ": ", joined)).rstrip()
-        if not new.startswith(": "):
-            new = ": " + new.lstrip(" :")
+        new = sep + re.sub(r"\s{2,}", " ", _SEP_RE.sub("", joined, count=1)).rstrip()
+        missing = not new.strip(" :-–") or (CAPTION_MISSING_TEXT and CAPTION_MISSING_TEXT in new)
+        if missing:
+            new = sep
         ts[0].text = new
         ts[0].set("{http://www.w3.org/XML/1998/namespace}space", "preserve")
         for t in ts[1:]:
@@ -1246,6 +1395,34 @@ def _normalize_captions(doc):
             r_el.remove(t)
             if not [c for c in r_el if c.tag != qn("w:rPr")]:
                 r_el.getparent().remove(r_el)
+        if missing and CAPTION_MISSING_TEXT:
+            # opis bez teksta: dodaj oznaku (posebni run, istaknut) da ga word-check prijavi
+            src_r = ts[0].getparent()
+            mr = copy.deepcopy(src_r)
+            for c in [c for c in mr if c.tag != qn("w:rPr")]:
+                mr.remove(c)
+            t = OxmlElement("w:t"); t.text = CAPTION_MISSING_TEXT
+            mr.append(t)
+            if CAPTION_MISSING_HIGHLIGHT:
+                rPr = mr.find(qn("w:rPr"))
+                if rPr is None:
+                    rPr = OxmlElement("w:rPr"); mr.insert(0, rPr)
+                for el in rPr.findall(qn("w:highlight")):
+                    rPr.remove(el)
+                hl = OxmlElement("w:highlight"); hl.set(qn("w:val"), CAPTION_MISSING_HIGHLIGHT)
+                after = None
+                for tag in ("w:rStyle", "w:rFonts", "w:b", "w:bCs", "w:i", "w:iCs", "w:caps", "w:smallCaps",
+                            "w:strike", "w:dstrike", "w:outline", "w:shadow", "w:emboss", "w:imprint", "w:noProof",
+                            "w:snapToGrid", "w:vanish", "w:webHidden", "w:color", "w:spacing", "w:w", "w:kern",
+                            "w:position", "w:sz", "w:szCs"):
+                    el = rPr.find(qn(tag))
+                    if el is not None:
+                        after = el
+                if after is not None:
+                    after.addnext(hl)
+                else:
+                    rPr.insert(0, hl)
+            src_r.addnext(mr)
 
 
 def _set_keep_next(p_el):
@@ -1293,6 +1470,44 @@ def _strip_heading_whitespace(doc):
             ts[-1].text = ts[-1].text.rstrip()
 
 
+def _uniform_heading_indents(doc):
+    """Svi numerirani naslovi (Heading 1-3) jednako povuceni: broj na HEADING_NUMBER_POS_CM,
+    tekst na HEADING_TEXT_POS_CM od margine (bili su rucno uvlaceni na 4 razlicita nacina)."""
+    if HEADING_NUMBER_POS_CM is None or HEADING_TEXT_POS_CM is None:
+        return
+    text_tw = int(Cm(HEADING_TEXT_POS_CM).twips)
+    hang_tw = text_tw - int(Cm(HEADING_NUMBER_POS_CM).twips)
+    for p_el in doc.element.body.iter(qn("w:p")):
+        p = Paragraph(p_el, doc)
+        name = (p.style.name or "") if p.style is not None else ""
+        if name not in ("Heading 1", "Heading 2", "Heading 3"):
+            continue
+        pPr = p_el.find(qn("w:pPr"))
+        if pPr is None:
+            pPr = OxmlElement("w:pPr")
+            p_el.insert(0, pPr)
+        for tag in (qn("w:tabs"), qn("w:ind")):
+            for el in pPr.findall(tag):
+                pPr.remove(el)
+        tabs = OxmlElement("w:tabs")
+        for pos in (360, 792, 1440):            # tabovi iz definicije numeracije naslova
+            t = OxmlElement("w:tab"); t.set(qn("w:val"), "clear"); t.set(qn("w:pos"), str(pos)); tabs.append(t)
+        t = OxmlElement("w:tab"); t.set(qn("w:val"), "num"); t.set(qn("w:pos"), str(text_tw)); tabs.append(t)
+        ind = OxmlElement("w:ind"); ind.set(qn("w:left"), str(text_tw)); ind.set(qn("w:hanging"), str(hang_tw))
+        # redoslijed u pPr: ... tabs ... spacing, ind ... jc
+        anchor = None
+        for tag in ("w:pStyle", "w:keepNext", "w:keepLines", "w:pageBreakBefore", "w:widowControl", "w:numPr"):
+            el = pPr.find(qn(tag))
+            if el is not None:
+                anchor = el
+        if anchor is not None:
+            anchor.addnext(tabs)
+        else:
+            pPr.insert(0, tabs)
+        sp = pPr.find(qn("w:spacing"))
+        (sp if sp is not None else tabs).addnext(ind)
+
+
 def _set_update_fields_on_open(doc):
     """Word pri otvaranju pita za azuriranje polja (sadrzaj, popis tablica/slika, brojevi stranica)."""
     if not UPDATE_FIELDS_ON_OPEN:
@@ -1332,15 +1547,11 @@ def _format_body(doc):
                 is_heading = _is_heading(p)
                 has_text = bool(p.text.strip()) or has_img
                 text_stripped = p.text.strip() if p.text else ""
-                is_caption = bool(text_stripped and CAPTION_RE.match(text_stripped))
+                is_caption = _is_caption_el(el, text_stripped)
                 force_align = None
                 if is_caption and not is_heading and not has_img:
                     force_align = "center"
-                elif not is_heading and lvl is None and has_text and not has_img:
-                    if prev_was_image and IMAGE_ALIGNMENT is not None:
-                        force_align = IMAGE_ALIGNMENT
-                    elif prev_elem_was_table and TABLE_ALIGNMENT is not None:
-                        force_align = TABLE_ALIGNMENT
+                # obican tekst odmah ispod tablice/slike NE centriramo (samo opis), ostaje TEXT_ALIGNMENT
                 inherit = None
                 if INHERIT_LIST_LEVEL and lvl is None and not is_heading and not has_img and has_text and not is_caption:
                     if prev_list_level is not None:
@@ -1484,7 +1695,9 @@ def process_file(path_in, path_out):
     _num_info_cache.clear()
     doc = Document(str(path_in))
     _disable_track_changes(doc)
+    _set_document_defaults(doc)
     _apply_font_everywhere(doc)
+    _normalize_font_sizes(doc)
     split = _isolate_skip_pages(doc)
     _apply_margins(doc, skip_first=split)
     _fix_header_footer_width(doc)
@@ -1493,6 +1706,7 @@ def process_file(path_in, path_out):
     _fix_numbering_indents(doc)
     _format_body(doc)
     _format_all_tables(doc)
+    _format_table_cells(doc)
     _shrink_wide_tables(doc)
     _resize_and_border_images(doc)
     _remove_empty_paragraphs_around_captions(doc)
@@ -1502,6 +1716,7 @@ def process_file(path_in, path_out):
     _normalize_captions(doc)
     _keep_captions_with_objects(doc)
     _strip_heading_whitespace(doc)
+    _uniform_heading_indents(doc)
     _set_update_fields_on_open(doc)
     doc.save(str(path_out))
     _word_fix_image_caption(path_out)

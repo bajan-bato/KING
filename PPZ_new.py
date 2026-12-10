@@ -7,28 +7,71 @@ from openpyxl import load_workbook
 # CONFIG
 # ============================================================
 
-INPUT_EXCEL = "data/CARNET_G1_G2_plan usluga_v0.14.xlsx"
-OUTPUT_EXCEL = "out/CARNET_G1_G2_plan usluga_v0.14.xlsx"
+# Profil iz PROFILES: "ELO", "ELU", "ELO_ANEKS", "ELU_ANEKS" (tablica, sheetovi, stupci, tip imena)
+# Moze i iz komandne linije: python PPZ_new.py ELU_ANEKS
+MODE = "ELO"
+import sys as _sys
+if len(_sys.argv) > 1:
+    MODE = _sys.argv[1]
 
-# Now this scans recursively through every folder inside out/
-INPUT_PDF_DIR = "out/"
-
-LOG_FILE = "out/unmatched_pdfs.log"
-
-# Filename group -> Excel sheet
-SHEETS = {
-    "1": "G1_ plan usluga",
-    "2": "G2_ plan usluga",
+PROFILES = {
+    "ELU": dict(
+        INPUT_EXCEL="in/CARNET_G1_G2_plan usluga_v0.14.xlsx",
+        OUTPUT_EXCEL="out/CARNET_G1_G2_plan usluga_v0.14.xlsx",
+        INPUT_PDF_DIR="out/elu_17_11/",
+        SHEETS={"1": "G1_ plan usluga", "2": "G2_ plan usluga"},
+        COL_PPZ="B", COL_EL="D", COL_ID="E", COL_TIP="G",      # v0.14: B PPZ, C ShP, D ELU, E ID, G tip
+    ),
+    "ELO": dict(
+        INPUT_EXCEL="in/CARNET_G1_G2_plan_v0.36.xlsx",
+        OUTPUT_EXCEL="out/CARNET_G1_G2_plan_v0.36.xlsx",
+        INPUT_PDF_DIR="in/",
+        SHEETS={"1": "G1_ planiranje", "2": "G2_ planiranje"},
+        COL_PPZ="B", COL_EL="D", COL_ID="E", COL_TIP="H",
+    ),
+    # Aneks ugovora 1 (ELO/ELU s brojem 800+)
+    "ELO_ANEKS": dict(
+        TYPE="ELO",
+        INPUT_EXCEL="in/CARNET_G1_G2_plan aneks_v0.10.xlsx",
+        OUTPUT_EXCEL="out/CARNET_G1_G2_plan aneks_v0.10.xlsx",
+        INPUT_PDF_DIR="out/aneks_17_11/",
+        SHEETS={"1": "G1_ planiranje", "2": "G2_ planiranje"},
+        COL_PPZ="B", COL_EL="C", COL_ID="D", COL_TIP="G",
+    ),
+    "ELU_ANEKS": dict(
+        TYPE="ELU",
+        INPUT_EXCEL="in/CARNET_G1_G2_plan usluga aneks_v0.2.xlsx",
+        OUTPUT_EXCEL="out/CARNET_G1_G2_plan usluga aneks_v0.2.xlsx",
+        INPUT_PDF_DIR="out/aneks_17_11/",
+        SHEETS={"1": "G1_ planiranje", "2": "G2_ planiranje"},
+        COL_PPZ="B", COL_EL="C", COL_ID="D", COL_TIP="G",
+    ),
 }
 
+_P = PROFILES[MODE]
+LIST_TYPE = _P.get("TYPE", MODE)          # ELO ili ELU u imenu datoteke
+INPUT_EXCEL = _P["INPUT_EXCEL"]
+OUTPUT_EXCEL = _P["OUTPUT_EXCEL"]
+
+# Scans recursively through every folder inside INPUT_PDF_DIR
+INPUT_PDF_DIR = _P["INPUT_PDF_DIR"]
+
+LOG_FILE = f"out/unmatched_pdfs_{MODE}.log"
+
+# Filename group -> Excel sheet
+SHEETS = _P["SHEETS"]
+
 # Excel columns
-COL_PPZ = "B"
-COL_EL = "C"
-COL_ID = "D"
-COL_TIP = "F"
+COL_PPZ = _P["COL_PPZ"]
+COL_EL = _P["COL_EL"]
+COL_ID = _P["COL_ID"]
+COL_TIP = _P["COL_TIP"]
 
 # Value to write into COL_PPZ when PDF is matched
 MATCH_VALUE = 6
+
+# False: celija koja vec ima DRUGI PPZ se ne prepisuje, nego se prijavi u logu ([ALREADY PPZ])
+OVERWRITE_EXISTING = False
 
 # If True, bad/unmarked PDFs are written to the log.
 # If False, files like UNMARKED_page_001.pdf are silently ignored.
@@ -38,7 +81,7 @@ LOG_BAD_FILENAMES = True
 
 
 PDF_PATTERN = re.compile(
-    r"^G\s*(?P<group>[12])\s+ELU\s+(?P<el>.+?)-(?P<id>.+?)(?:__\d+)?\.pdf$",
+    r"^G\s*(?P<group>[12])\s+" + LIST_TYPE + r"\s+(?P<el>.+?)-(?P<id>[0-9]+)(?:_(?:evidencija|edukacija))?(?:__\d+)?\.pdf$",
     re.IGNORECASE,
 )
 
@@ -187,6 +230,7 @@ def main():
         excel_duplicate_warnings.extend(duplicate_warnings)
 
     unmatched = []
+    already = []
     skipped = []
     matched_count = 0
     processed_pdf_count = 0
@@ -242,12 +286,22 @@ def main():
             )
             continue
 
-        ws[f"{COL_PPZ}{row_num}"] = MATCH_VALUE
+        cell = ws[f"{COL_PPZ}{row_num}"]
+        old = cell.value
+        if old not in (None, "") and str(old).strip() != str(MATCH_VALUE):
+            if not OVERWRITE_EXISTING:
+                already.append(f"[ALREADY PPZ {old}] {relative_pdf_path} -> sheet='{ws.title}' row {row_num} (nije prepisano)")
+                continue
+            already.append(f"[OVERWRITTEN PPZ {old} -> {MATCH_VALUE}] {relative_pdf_path} -> sheet='{ws.title}' row {row_num}")
+        elif old not in (None, ""):
+            already.append(f"[VEC {MATCH_VALUE}] {relative_pdf_path} -> sheet='{ws.title}' row {row_num}")
+        cell.value = MATCH_VALUE
         matched_count += 1
 
     wb.save(output_excel_path)
 
     log_lines = [
+        f"Mode: {MODE}",
         f"Input Excel: {input_excel_path}",
         f"Output Excel: {output_excel_path}",
         f"PDF root folder scanned recursively: {input_pdf_dir}",
@@ -292,6 +346,11 @@ def main():
         log_lines.extend(skipped)
         log_lines.append("")
 
+    if already:
+        log_lines.extend(["PPZ vec upisan:", "---------------"])
+        log_lines.extend(already)
+        log_lines.append("")
+
     log_lines.extend([
         "Unmatched / bad files:",
         "----------------------",
@@ -312,6 +371,8 @@ def main():
     print(f"Bad filename PDFs: {bad_filename_count}")
     print(f"Skipped unmarked PDFs: {skipped_count}")
     print(f"Unmatched entries: {len(unmatched)}")
+    for line in already + unmatched:
+        print("  " + line)
 
 
 if __name__ == "__main__":

@@ -1,12 +1,43 @@
+# --- Tajne: OAuth tokeni i Google credentials (NIKAD u git) ---
+credentials.json
+token*.json
+*.json
+!.vscode/settings.json
+
+# --- Python ---
+__pycache__/
+*.pyc
+
+# --- Radne mape s podacima klijenta (skenovi, tablice, Wordovi, mailovi) ---
+in/
+out/
+data/
+rotate/
+rotated/
+scans/
+arhiva/
+na_cekanju/
+output/
+sortiranje_pdf/
+mail_cache/
+
+# --- Tipovi datoteka s podacima, gdje god bili ---
 *.pdf
 *.xlsx
+*.XLSX
+*.xls
 *.docx
+*.doc
 *.png
-*.msg
 *.jpg
 *.jpeg
-*.rar
-*.zio
-*.XLSX
+*.msg
 *.eml
-*.json
+*.rar
+*.zip
+*.7z
+*.log
+*.exe
+
+# --- Office lock datoteke ---
+~$*

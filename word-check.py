@@ -23,6 +23,11 @@ UPPER_RE = re.compile(r"\b[A-Z]{2,}\b")
 
 SKIP_WORDS = {"OK", "ID"}
 
+# Mora odgovarati docx-format.py (CAPTION_SEPARATOR / CAPTION_MISSING_TEXT)
+CAPTION_SEPARATOR = " - "
+CAPTION_MISSING_TEXT = "[NEDOSTAJE OPIS]"
+CAPTION_LABEL_RE = re.compile(r"^\s*(Table|Tablica|Figure|Fig\.?|Slika)\s*(\d+)(.*)$", re.IGNORECASE | re.S)
+
 
 # =============================================================
 # python-docx helpers
@@ -46,6 +51,17 @@ def iterate_body(doc):
             yield ("p", Paragraph(el, doc), el)
         elif el.tag == qn("w:tbl"):
             yield ("tbl", Table(el, doc), el)
+
+
+def el_text(el):
+    """Sav tekst elementa, i iz polja koja Word spremi kao w:fldSimple (python-docx .text ih preskace)."""
+    return "".join(t.text or "" for t in el.iter(qn("w:t")))
+
+
+def has_seq_field(el):
+    if any("SEQ" in (i.text or "") for i in el.iter(qn("w:instrText"))):
+        return True
+    return any("SEQ" in (f.get(qn("w:instr")) or "") for f in el.iter(qn("w:fldSimple")))
 
 
 def has_image_el(el):
@@ -126,7 +142,7 @@ def extract_acronyms(table):
 def find_nearby_caption(elements, idx, pattern, max_offset=5):
     kind, item, el = elements[idx]
     if kind == "p":
-        text = item.text or ""
+        text = el_text(el)
         m = pattern.search(text)
         if m:
             return text.strip(), int(m.group(1))
@@ -138,7 +154,7 @@ def find_nearby_caption(elements, idx, pattern, max_offset=5):
                 continue
             kind, item, el = elements[j]
             if kind == "p":
-                text = item.text or ""
+                text = el_text(el)
                 m = pattern.search(text)
                 if m:
                     return text.strip(), int(m.group(1))
@@ -146,11 +162,58 @@ def find_nearby_caption(elements, idx, pattern, max_offset=5):
                 for row in item.rows:
                     for cell in row.cells:
                         for p in cell.paragraphs:
-                            text = p.text or ""
+                            text = el_text(p._element)
                             m = pattern.search(text)
                             if m:
                                 return text.strip(), int(m.group(1))
     return None, None
+
+
+def caption_problem(text):
+    """Za tekst opisa ('Table 70 - ...') vrati (oznaka, greska) ili None ako je opis u redu."""
+    m = CAPTION_LABEL_RE.match(text or "")
+    if not m:
+        return None
+    label = f"{m.group(1).capitalize()} {m.group(2)}"
+    tail = m.group(3).rstrip()
+    if CAPTION_MISSING_TEXT and CAPTION_MISSING_TEXT in tail:
+        return label, "Prazan opis (označeno " + CAPTION_MISSING_TEXT + ")"
+    if not tail.strip(" :-.–—"):
+        return label, "Prazan opis"
+    if CAPTION_SEPARATOR and not tail.startswith(CAPTION_SEPARATOR):
+        return label, f"Separator nije '{CAPTION_SEPARATOR.strip()}'"
+    return None
+
+
+def collect_caption_problems(doc):
+    """Opisi (paragrafi sa SEQ poljem) koji su prazni / oznaceni / s krivim separatorom."""
+    out = []
+    for el in doc.element.body.iter(qn("w:p")):
+        if not has_seq_field(el):
+            continue
+        text = el_text(el)
+        if "\t" in text:
+            continue
+        prob = caption_problem(text)
+        if prob:
+            out.append(prob)
+    return out
+
+
+def caption_pages(wdoc):
+    """{'Table 70': stranica} preko SEQ polja u Wordu."""
+    pages = {}
+    try:
+        for f in wdoc.Fields:
+            if f.Type != 12:      # wdFieldSequence
+                continue
+            par = f.Result.Paragraphs(1)
+            m = CAPTION_LABEL_RE.match(par.Range.Text or "")
+            if m:
+                pages.setdefault(f"{m.group(1).capitalize()} {m.group(2)}", par.Range.Information(3))
+    except Exception as e:
+        print(f"    (stranice opisa: {e})", flush=True)
+    return pages
 
 
 def collect_tandf_entries(elements):
@@ -172,7 +235,7 @@ def collect_tandf_entries(elements):
                     in_section = False
                     continue
             if in_section:
-                text = item.text or ""
+                text = el_text(el)
                 for m in TABLE_CAPTION_RE.finditer(text):
                     entries.add(("table", int(m.group(1))))
                 for m in FIGURE_CAPTION_RE.finditer(text):
@@ -182,7 +245,7 @@ def collect_tandf_entries(elements):
                 for row in item.rows:
                     for cell in row.cells:
                         for p in cell.paragraphs:
-                            text = p.text or ""
+                            text = el_text(p._element)
                             for m in TABLE_CAPTION_RE.finditer(text):
                                 entries.add(("table", int(m.group(1))))
                             for m in FIGURE_CAPTION_RE.finditer(text):
@@ -310,6 +373,9 @@ def analyze_docx(path, word):
             elif ("figure", caption_num) not in tandf_entries:
                 figure_issues.append((my_idx, "Nije u Tables and figures"))
 
+    caption_issues = collect_caption_problems(doc)
+    caption_page = {}
+
     starts = []
     page_texts = []
     table_page_by_idx = {}
@@ -375,6 +441,9 @@ def analyze_docx(path, word):
                     pass
             print(f"    slike ({n_sh}): {time.time()-t3:.1f}s", flush=True)
 
+            if caption_issues:
+                caption_page = caption_pages(wdoc)
+
             wdoc.Close(False)
         except Exception as e:
             print(f"  Word greska: {e}", flush=True)
@@ -439,6 +508,9 @@ def analyze_docx(path, word):
     for widx, err in figure_issues:
         pg = figure_page_by_idx.get(widx, "?")
         ft_rows.append(("Figura", err, str(pg)))
+    for label, err in caption_issues:
+        kind = "Tablica" if label.lower().startswith(("table", "tablica")) else "Figura"
+        ft_rows.append((kind, f"{label}: {err}", str(caption_page.get(label, "?"))))
 
     return known_rows, unknown_rows, ft_rows
 

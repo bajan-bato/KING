@@ -36,6 +36,7 @@ Flags files with detailed reasons:
 """
 
 import os
+import json
 import re
 import sys
 import csv
@@ -65,13 +66,24 @@ MAX_RETRIES = 3
 RETRY_DELAY = 1
 
 request_count = 0
+EDU_ROTATE = None     # --edu-rotate: rotacija stranica liste edukacije (npr. 270 = 90 ulijevo)
+
+# Opcionalni cache OCR teksta (--ocr-cache datoteka.json): kljuc "<ime pdf-a>#<stranica>"
+OCR_CACHE = {}
+OCR_CACHE_PATH = None
 
 
 # ============================================================
 # EXCEL CONFIGURATION
 # ============================================================
 
-EXCEL_PATH = "data/CARNET_G1_G2_plan aneks_v0.10.xlsx"
+# --profile odabire tablicu za provjeru broja / model (CSV)
+EXCEL_PROFILES = {
+    "ELO_ANEKS": ("data/CARNET_G1_G2_plan aneks_v0.12.xlsx", {1: "G1_ planiranje", 2: "G2_ planiranje"}, 2, 3, 6),
+    "ELO": ("data/CARNET_G1_G2_plan_v0.36.xlsx", {1: "G1_ planiranje", 2: "G2_ planiranje"}, 3, 4, 7),  # C ELO, D ID, G model
+    "ELU": ("data/CARNET_G1_G2_plan usluga_v0.15.xlsx", {1: "G1_ plan usluga", 2: "G2_ plan usluga"}, 3, 4, 6),  # B PPZ, C ShP, D ELU, E ID, G tip
+}
+EXCEL_PATH = "data/CARNET_G1_G2_plan aneks_v0.12.xlsx"
 
 EXCEL_SHEETS = {
     1: "G1_ planiranje",
@@ -284,6 +296,40 @@ def ocr_image_from_api(image: Image.Image) -> str:
     print("\nAll API keys exhausted or failed.")
     return ""
 
+# Lista edukacije: "EVIDENCIJSKA LISTA G2 ELU 106e-1918" + "Naziv dogadanja/edukacije/sastanka"
+EDU_TITLE_RE = re.compile(
+    r"EVIDENCIJSKA\s+LISTA\s*[I|l1]?\s*G\s*([12])\s+(EL[UO])\s*(?:([0-9]+[a-z]?)\s*[-\u2013]\s*([0-9]{1,4}))?",
+    re.IGNORECASE,
+)
+# OCR ponekad vrati cirilicna slova koja izgledaju kao latinicna
+_LOOKALIKE = str.maketrans({"\u0430": "a", "\u0435": "e", "\u043e": "o", "\u0441": "c", "\u0440": "p",
+                            "\u0445": "x", "\u0410": "A", "\u0415": "E", "\u041e": "O", "\u0421": "C"})
+
+
+def normalize_ocr(text: str) -> str:
+    return (text or "").translate(_LOOKALIKE)
+
+
+def find_edu_title(text: str):
+    """(tip, grupa, 'EL-ID' ili None) za listu edukacije, inace None."""
+    t = normalize_ocr(text)
+    if not re.search(r"edukacij", t, re.IGNORECASE):
+        return None
+    m = EDU_TITLE_RE.search(t)
+    if not m:
+        return None
+    title = f"{m.group(3).lower()}-{m.group(4)}" if m.group(3) and m.group(4) else None
+    return m.group(2).upper(), int(m.group(1)), title
+
+
+ELU_TEXT_RE = re.compile(r"izvr[sš]ene\s+su\s+sljede|vrsta\s+usluge", re.IGNORECASE)
+
+
+def detect_list_type(text: str) -> str:
+    """ELU lista: '...izvrsene su sljedece usluge' / stupac 'Vrsta usluge'; ELO: '...isporuceni su sljedeci setovi'."""
+    return "ELU" if ELU_TEXT_RE.search(text or "") else "ELO"
+
+
 def find_title_and_group(text: str) -> Tuple[Optional[str], Optional[int]]:
     """
     Find:
@@ -434,7 +480,7 @@ def write_pdf_range(
     start: int,
     end: int,
     out_path: str,
-    rotate: bool,
+    rotate,
 ) -> None:
     """
     Write pages start..end-1 into one PDF.
@@ -444,8 +490,9 @@ def write_pdf_range(
     for page_num in range(start, end):
         page = reader.pages[page_num]
 
-        if rotate:
-            page.rotate(180)
+        deg = rotate if isinstance(rotate, int) and not isinstance(rotate, bool) else (180 if rotate else 0)
+        if deg:
+            page.rotate(deg)
 
         writer.add_page(page)
 
@@ -489,25 +536,66 @@ def process_pdf(
         images = [img.rotate(180, expand=True) for img in images]
 
     markers = []
+    page_types = {}
+    page_texts = {}
+    page_kinds = {}
 
     for idx, img in enumerate(images):
         print(f"  Page {idx + 1}/{total_pages}...", end="", flush=True)
 
-        text = ocr_image_from_api(img)
+        ck = f"{os.path.basename(input_pdf)}#{idx}"
+        if ck in OCR_CACHE:
+            text = OCR_CACHE[ck]
+        else:
+            text = ocr_image_from_api(img)
+            if text and OCR_CACHE_PATH:
+                OCR_CACHE[ck] = text
+                with open(OCR_CACHE_PATH, "w", encoding="utf-8") as fh:
+                    json.dump(OCR_CACHE, fh, ensure_ascii=False, indent=1)
+        page_texts[idx] = text
 
         if not text:
             print(" [OCR failed]")
             continue
 
-        title_str, group_num = find_title_and_group(text)
+        edu = find_edu_title(text)
+        title_str, group_num = (None, None) if edu else find_title_and_group(normalize_ocr(text))
 
-        if title_str and group_num is not None:
+        if edu:
+            markers.append((idx, edu[2], edu[1]))       # broj se moze ispraviti nakon petlje
+            page_types[idx] = edu[0]
+            page_kinds[idx] = "edu"
+            print(f" [found: {edu[0]} {edu[2] or '?'} EDUKACIJA, Grupa {edu[1]}]")
+        elif title_str and group_num is not None:
             markers.append((idx, title_str, group_num))
-            print(f" [found: {title_str}, Grupa {group_num}]")
+            page_types[idx] = detect_list_type(text)
+            page_kinds[idx] = "lista"
+            print(f" [found: {page_types[idx]} {title_str}, Grupa {group_num}]")
         else:
             print(" [no marker]")
 
-    reasons = []
+    # Broj liste edukacije: OCR ga zna krivo procitati (106g umjesto 106b) ili ga nema.
+    # 1) ako je odmah iduca stranica lista usluga iste grupe i istog ID-a (ili broj fali) -> uzmi njezin broj
+    # 2) inace mora postojati u tablici (lookup), inace se oznaci za rucnu provjeru
+    edu_notes = []
+    for n, (idx, title, grp) in enumerate(markers):
+        if page_kinds.get(idx) != "edu":
+            continue
+        nxt = markers[n + 1] if n + 1 < len(markers) else None
+        fixed = title
+        if nxt and nxt[0] == idx + 1 and page_kinds.get(nxt[0]) == "lista" and nxt[2] == grp:
+            if not title or title.split("-")[-1] == nxt[1].split("-")[-1]:
+                fixed = nxt[1]
+        if fixed and lookup and (grp, fixed.split("-")[0], fixed.split("-")[-1]) not in lookup:
+            edu_notes.append(f"Edukacija str. {idx + 1}: '{fixed}' nije u tablici - provjeri ime")
+        if not fixed:
+            fixed = f"NEPOZNATO_str{idx + 1}"
+            edu_notes.append(f"Edukacija str. {idx + 1}: broj nije procitan - provjeri ime")
+        if fixed != title:
+            print(f"  Edukacija str. {idx + 1}: '{title}' -> '{fixed}' (prema listi usluga na str. {idx + 2})")
+        markers[n] = (idx, fixed, grp)
+
+    reasons = list(edu_notes)
 
     if total_pages == 1:
         reasons.append(f"File has only 1 page, contains {len(markers)} marker(s)")
@@ -527,11 +615,12 @@ def process_pdf(
     seen_inside = set()
     internal_duplicates = []
 
-    for _, title_str, _ in markers:
-        if title_str in seen_inside and title_str not in internal_duplicates:
+    for m_idx, title_str, _ in markers:
+        k = (title_str, page_kinds.get(m_idx))
+        if k in seen_inside and title_str not in internal_duplicates:
             internal_duplicates.append(title_str)
 
-        seen_inside.add(title_str)
+        seen_inside.add(k)
 
     if internal_duplicates:
         reasons.append(
@@ -624,7 +713,9 @@ def process_pdf(
         all_rows.append((el_part, id_part, model, number))
 
         safe_title = safe_filename(title_str.replace(" ", "_"), default="EL_ID")
-        out_name = f"G{group_num} ELO {safe_title}.pdf"
+        is_edu = page_kinds.get(start) == "edu"
+        suffix = "_edukacija" if is_edu else ""
+        out_name = f"G{group_num} {page_types.get(start, 'ELO')} {safe_title}{suffix}.pdf"
         out_path = os.path.join(source_output_dir, out_name)
         out_path = unique_path(out_path)
 
@@ -633,7 +724,7 @@ def process_pdf(
             start=start,
             end=end,
             out_path=out_path,
-            rotate=rotate,
+            rotate=(EDU_ROTATE if (is_edu and EDU_ROTATE is not None) else rotate),
         )
 
         print(f"Saved: {out_path} pages {start + 1}-{end}")
@@ -677,12 +768,50 @@ def main():
     )
 
     parser.add_argument(
+        "--edu-rotate",
+        type=int,
+        default=None,
+        help="Rotacija stranica liste edukacije u stupnjevima (90 = udesno, 270 = ulijevo); inace kao --rotate",
+    )
+
+    parser.add_argument(
+        "--profile",
+        choices=sorted(EXCEL_PROFILES),
+        default=None,
+        help="Tablica za provjeru brojeva (ELO = plan v0.36, ELU = plan usluga v0.15, ELO_ANEKS = aneks v0.12)",
+    )
+
+    parser.add_argument(
+        "--excel",
+        default=None,
+        help="Druga datoteka tablice za --profile (isti raspored stupaca)",
+    )
+
+    parser.add_argument(
+        "--ocr-cache",
+        default=None,
+        help="JSON datoteka za spremanje/ponovno koristenje OCR teksta po stranici",
+    )
+
+    parser.add_argument(
         "--append",
         action="store_true",
         help="Append to CSV",
     )
 
     args = parser.parse_args()
+
+    global OCR_CACHE, OCR_CACHE_PATH, EDU_ROTATE, EXCEL_PATH, EXCEL_SHEETS, EXCEL_EL_COL, EXCEL_ID_COL, EXCEL_MODEL_COL
+    EDU_ROTATE = args.edu_rotate
+    if args.profile:
+        EXCEL_PATH, EXCEL_SHEETS, EXCEL_EL_COL, EXCEL_ID_COL, EXCEL_MODEL_COL = EXCEL_PROFILES[args.profile]
+    if args.excel:
+        EXCEL_PATH = args.excel
+    if args.ocr_cache:
+        OCR_CACHE_PATH = args.ocr_cache
+        if os.path.exists(OCR_CACHE_PATH):
+            with open(OCR_CACHE_PATH, encoding="utf-8") as fh:
+                OCR_CACHE = json.load(fh)
 
     if not os.path.isdir(args.group):
         print(f"Error: Directory '{args.group}' not found.")

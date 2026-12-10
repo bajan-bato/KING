@@ -1,4 +1,14 @@
 #!/usr/bin/env python3
+"""
+Upis serijskih brojeva u Word evidencijske liste (in/*.docx -> out/), varijanta
+"svaka otpremnica ima svoj excel" (data/serijski/<broj otpremnice>.xlsx).
+
+  py -3.10 serijski_split.py [--datum "14. 12. 2026."]
+
+data/serijski/excel.xlsx povezuje ELO-ID s brojem otpremnice. Za varijantu u kojoj su
+sve otpremnice u jednom excelu vidi serijski_jedan.py (koristi matching iz ove skripte).
+Izvjestaj sa zastavicama: out/zastavice.xlsx
+"""
 from pathlib import Path
 from dataclasses import dataclass
 from collections import defaultdict
@@ -38,7 +48,7 @@ COL_TIP = "E"
 NO_SERIAL_TEXT = "/"
 
 DOCX_NAME_PATTERN = re.compile(
-    r"^G(?P<group>\d+)\s+ELO\s+(?P<elo>.+?)\s*[-–]\s*(?P<id>.+?)\.docx$",
+    r"^G(?P<group>\d+)\s+(?P<type>EL[OU])\s+(?P<elo>.+?)\s*[-–—]\s*(?P<id>.+?)\.docx$",
     re.IGNORECASE,
 )
 
@@ -159,6 +169,10 @@ def normalize_key(value) -> str:
     return clean_display(value).casefold()
 
 
+# isti proizvodjac pod drugim imenom (u Wordu "Philips 86BDL...", na otpremnici "PPDS 86BDL...")
+BRAND_ALIASES = {"philips": "ppds"}
+
+
 def normalize_for_match(value) -> str:
     text = clean_display(value)
     text = strip_accents(text).casefold()
@@ -166,7 +180,14 @@ def normalize_for_match(value) -> str:
     text = text.replace("+", " plus ")
     text = re.sub(r"([a-z])([A-Z])", r"\1 \2", text)
     text = re.sub(r"[^0-9a-zA-Z]+", " ", text)
+    text = " ".join(BRAND_ALIASES.get(w, w) for w in text.split())
     return re.sub(r"\s+", " ", text).strip()
+
+
+def model_codes(value):
+    """Sifre modela: rijeci sa slovima i brojkama, barem 5 znakova (npr. 86bdl4252e)."""
+    return {t for t in normalize_for_match(value).split()
+            if len(t) >= 5 and re.search(r"[a-z]", t) and re.search(r"\d", t)}
 
 
 def compact_for_match(value) -> str:
@@ -331,11 +352,20 @@ def parse_docx_name(path):
         return None
     return {
         "group": match.group("group"),
+        "type": match.group("type").upper(),
         "elo": clean_display(match.group("elo")),
         "id": clean_display(match.group("id")),
         "elo_key": normalize_key(match.group("elo")),
         "id_key": normalize_key(match.group("id")),
     }
+
+
+def output_docx_name(path, parsed):
+    """Konzistentno ime izlaza: 'G2 ELO 907-152.docx' (bez razmaka oko crte, obicna crtica).
+    Ako se ime ne da procitati, ostaje originalno."""
+    if not parsed:
+        return path.name
+    return f"G{parsed['group']} {parsed['type']} {parsed['elo']}-{parsed['id']}.docx"
 
 
 def is_header_like(*values):
@@ -537,6 +567,25 @@ def ensure_signature_on_new_page(document):
 
     if target_tbl is None:
         return False
+
+    # "Ovaj dokument je izrađen u tri (3) primjerka..." pripada drugom listu, iznad potpisa:
+    # ako je odmah iznad tablice (preko praznih redaka), prijelom ide ispred tog paragrafa.
+    el = target_tbl.getprevious()
+    while el is not None and el.tag == qn("w:p") and not "".join(el.itertext()).strip():
+        el = el.getprevious()
+    if el is not None and el.tag == qn("w:p") and \
+            strip_accents("".join(el.itertext())).replace("đ", "d").strip().lower().startswith("ovaj dokument je izraden"):
+        anchor = el
+        before = anchor.getprevious()
+        if before is not None and before.tag == qn("w:p") and not "".join(before.itertext()).strip():
+            anchor = before  # zadrzi prazan red na vrhu druge stranice, kao u podlozi
+        pPr = anchor.find(qn("w:pPr"))
+        if pPr is None:
+            pPr = OxmlElement("w:pPr")
+            anchor.insert(0, pPr)
+        if pPr.find(qn("w:pageBreakBefore")) is None:
+            pPr.insert(0, OxmlElement("w:pageBreakBefore"))
+        return True
 
     prev = target_tbl.getprevious()
     if prev is not None and prev.tag == qn("w:p"):
@@ -996,10 +1045,24 @@ def duplicate_table_row_after(table, template_row_idx):
     return template_row_idx + 1
 
 
+def different_size(row_info, candidate_opis):
+    """Sifre modela na obje strane, a vodeci broj (dijagonala, npr. 65 u 65BDL4050Q) se razlikuje
+    -> to nikako nije isti uredaj (65" vs 75"), ni kao zamjenski model."""
+    row_codes = model_codes(row_info.model) | model_codes(row_info.stavka)
+    cand_codes = model_codes(candidate_opis)
+    if not row_codes or not cand_codes or (row_codes & cand_codes):
+        return False
+    lead = lambda codes: {m.group() for c in codes if (m := re.match(r"\d{2,3}", c))}
+    rl, cl = lead(row_codes), lead(cand_codes)
+    return bool(rl and cl and not (rl & cl))
+
+
 def find_best_unused_serial(row_info, serial_records):
     scored = []
     for idx, rec in enumerate(serial_records):
         if rec.used:
+            continue
+        if different_size(row_info, rec.opis):
             continue
         score, source, matched_text, method, method_details = best_score_for_docx_row(row_info, rec.opis)
         scored.append((score, idx, rec, source, matched_text, method, method_details))
@@ -1025,7 +1088,7 @@ def count_later_similar_docx_rows(table, start_row_idx, row_info, stavka_col_idx
 def serials_matching_same_row(row_info, serial_records, already_chosen_idx):
     matches = []
     for idx, rec in enumerate(serial_records):
-        if idx == already_chosen_idx or rec.used:
+        if idx == already_chosen_idx or rec.used or different_size(row_info, rec.opis):
             continue
         score, source, matched_text, method, method_details = best_score_for_docx_row(row_info, rec.opis)
         if score >= BEST_MATCH_MIN_SCORE:
@@ -1045,6 +1108,11 @@ def make_match_flag(method):
 
 
 def check_different_model(row_info, candidate_opis):
+    row_codes = model_codes(row_info.model) | model_codes(row_info.stavka)
+    cand_codes = model_codes(candidate_opis)
+    if row_codes and cand_codes:
+        # sifra modela je najjaci signal: ako postoji na obje strane, odlucuje ona
+        return not (row_codes & cand_codes), row_codes, cand_codes
     row_numeric = get_numeric_tokens(row_info.model) | get_numeric_tokens(row_info.stavka)
     cand_numeric = get_numeric_tokens(candidate_opis)
     if not row_numeric or not cand_numeric:
@@ -1056,13 +1124,12 @@ def check_different_model(row_info, candidate_opis):
 
 def append_extra_match_flags(flags, row_info, extra_rec, extra_method, extra_details, visible_name):
     warning = make_match_flag(extra_method)
-    if warning:
-        flags.append([warning, extra_rec.serial, f"{visible_name} -> {extra_rec.opis}; {extra_details}"])
+    flags.append([warning or "SPOJENO", extra_rec.serial, f"{visible_name} -> {extra_rec.opis}; {extra_details}".rstrip("; ")])
     diff_model, row_nums, cand_nums = check_different_model(row_info, extra_rec.opis)
     if diff_model:
         flags.append([
             "RAZLIČIT_MODEL", extra_rec.serial,
-            f"{visible_name} -> {extra_rec.opis}; brojevi se ne poklapaju "
+            f"{visible_name} -> {extra_rec.opis}; šifra modela se ne poklapa "
             f"(docx: {sorted(row_nums)}, otpremnica: {sorted(cand_nums)})"
         ])
 
@@ -1103,18 +1170,18 @@ def assign_serials_to_docx_table(table, stavka_col_idx, kolicina_col_idx, model_
         matched_count += 1
 
         warning = make_match_flag(method)
-        if warning:
-            flags.append([warning, best_rec.serial, f"{visible_name} -> {best_rec.opis}; {method_details}"])
+        flags.append([warning or "SPOJENO", best_rec.serial, f"{visible_name} -> {best_rec.opis}; {method_details}".rstrip("; ")])
 
         diff_model, row_nums, cand_nums = check_different_model(row_info, best_rec.opis)
         if diff_model:
             flags.append([
                 "RAZLIČIT_MODEL", best_rec.serial,
-                f"{visible_name} -> {best_rec.opis}; brojevi se ne poklapaju "
+                f"{visible_name} -> {best_rec.opis}; šifra modela se ne poklapa "
                 f"(docx: {sorted(row_nums)}, otpremnica: {sorted(cand_nums)})"
             ])
 
-        if second and (best_score - second[0]) < AMBIGUOUS_SCORE_MARGIN:
+        if second and (best_score - second[0]) < AMBIGUOUS_SCORE_MARGIN and \
+                normalize_for_match(second[2].opis) != normalize_for_match(best_rec.opis):
             flags.append([
                 "BLIZAK_MATCH", best_rec.serial,
                 f"{visible_name} -> {best_rec.opis}; drugi mogući: {second[2].opis}",
@@ -1151,10 +1218,112 @@ def assign_serials_to_docx_table(table, stavka_col_idx, kolicina_col_idx, model_
 
 
 # ============================================================
+# DATUM ISPORUKE
+# ============================================================
+
+DATE_LABEL_RE = re.compile(r"datum\s+isporuke\s*:?", re.IGNORECASE)
+
+
+def fill_delivery_date(document, date_text):
+    """Upisuje datum iza 'Datum isporuke:' (zadnji takav paragraf u dokumentu), umjesto crte ____.
+    Vraca True ako je upisano. Prazan date_text -> nista."""
+    date_text = (date_text or "").strip()
+    if not date_text:
+        return False
+    target = None
+    for paragraph in document.paragraphs:
+        if DATE_LABEL_RE.search(paragraph.text):
+            target = paragraph
+    if target is None:
+        return False
+
+    runs = target.runs
+    label_idx = next((i for i, r in enumerate(runs) if DATE_LABEL_RE.search(r.text)), None)
+    if label_idx is None:
+        # labela je razbijena na vise runova: datum ide na kraj paragrafa
+        label_idx = len(runs) - 1
+    blank = next((r for r in runs[label_idx + 1:] if r.text.strip() and set(r.text.strip()) <= {"_", "."}), None)
+
+    if blank is None:
+        blank = target.add_run()
+    else:
+        for r in runs[label_idx + 1:]:
+            if r is not blank and set(r.text.strip()) <= {"_", "."}:
+                r.text = ""
+    blank.text = date_text
+    blank.font.name = FONT_NAME
+    blank.font.size = Pt(11)
+    blank.font.bold = False
+    blank.font.color.rgb = None
+    rPr = blank._element.get_or_add_rPr()
+    rPr.get_or_add_rFonts().set(qn("w:eastAsia"), FONT_NAME)
+    for tag in ("w:shd", "w:color"):
+        el = rPr.find(qn(tag))
+        if el is not None:
+            rPr.remove(el)
+    return True
+
+
+# ============================================================
 # PROCESSING
 # ============================================================
 
-def process_docx_files(index):
+def load_serials_split(otpremnica, cache):
+    """Serijski brojevi jedne otpremnice iz data/serijski/<otpremnica>.xlsx.
+    Vraca (records, (zastavica, detalji) ili None)."""
+    otpremnica_xlsx = find_otpremnica_xlsx(otpremnica)
+    if not otpremnica_xlsx:
+        return [], ("NEMA_XLSX_OTPREMNICE", "Nije pronađen XLSX za otpremnicu")
+    try:
+        if otpremnica_xlsx not in cache:
+            cache[otpremnica_xlsx] = read_otpremnica_serials(otpremnica_xlsx)
+    except Exception as exc:
+        return [], ("GREŠKA_XLSX_OTPREMNICE", str(exc))
+    return cache[otpremnica_xlsx], None
+
+
+def lookup_main_records(index, parsed):
+    """Redci iz excel.xlsx za dokument. Ako ELO sa slovom (npr. 955a) nema u excelu, uzima se ELO
+    bez slova (955) - matching po modelu onda odabere prave serijske. Vraca (redci, koristen_elo)."""
+    if not parsed:
+        return [], None
+    records = index.get((parsed["elo_key"], parsed["id_key"]), [])
+    if records:
+        return records, parsed["elo"]
+    base = re.sub(r"[a-z]+$", "", parsed["elo_key"])
+    if base != parsed["elo_key"]:
+        records = index.get((base, parsed["id_key"]), [])
+        if records:
+            return records, base
+    return [], None
+
+
+def doc_otpremnice(index, parsed, docx_name, flags=None):
+    """Lista otpremnica za dokument (bez duplikata); problemi se dodaju u flags."""
+    def flag(code, details):
+        if flags is not None:
+            flags.append([docx_name, "", code, "", details])
+    if not parsed:
+        flag("KRIVI_NAZIV_DATOTEKE", "Očekivano: G1 ELO <elo>-<id>.docx")
+        return []
+    records, used_elo = lookup_main_records(index, parsed)
+    if not records:
+        flag("NIJE_NAĐENO_U_EXCELU", f"ELO-ID: {parsed['elo']}-{parsed['id']}")
+        return []
+    if used_elo != parsed["elo"]:
+        flag("ELO_BEZ_SLOVA", f"{parsed['elo']}-{parsed['id']} nema u excelu; korišten {used_elo}-{parsed['id']} "
+                              f"(sve njegove otpremnice, serijski se biraju po modelu)")
+    out = []
+    for r in choose_main_records(records):
+        for part in split_otpremnice(r.otpremnica):
+            if part not in out:
+                out.append(part)
+    if not out:
+        flag("NEMA_OTPREMNICE", f"ELO-ID: {parsed['elo']}-{parsed['id']}")
+    return out
+
+
+def process_docx_files(index, serial_loader=load_serials_split, date_text=""):
     flags = []
     processed_count = 0
     skipped_count = 0
@@ -1175,74 +1344,41 @@ def process_docx_files(index):
     serial_cache = {}
 
     for docx_path in docx_files:
+        # Dokument ide u out/ samo ako je upisan barem jedan serijski (ostali redci dobiju '/'); problemi idu u zastavice.
         parsed = parse_docx_name(docx_path)
-        if not parsed:
-            flags.append([docx_path.name, "", "KRIVI_NAZIV_DATOTEKE", "", "Očekivano: G1 ELO <elo>-<id>.docx"])
-            rejected_count += 1
-            continue
-
-        key = (parsed["elo_key"], parsed["id_key"])
-        records_for_key = index.get(key, [])
-        if not records_for_key:
-            flags.append([docx_path.name, "", "NIJE_NAĐENO_U_EXCELU", "", f"ELO-ID: {parsed['elo']}-{parsed['id']}"])
-            rejected_count += 1
-            continue
-
-        records = choose_main_records(records_for_key)
-        otpremnice = []
-        seen_otpr = set()
-        for r in records:
-            for part in split_otpremnice(r.otpremnica):
-                if part not in seen_otpr:
-                    seen_otpr.add(part)
-                    otpremnice.append(part)
-        if not otpremnice:
-            flags.append([docx_path.name, "", "NEMA_OTPREMNICE", "", f"ELO-ID: {parsed['elo']}-{parsed['id']}"])
-            rejected_count += 1
-            continue
-
+        out_name = output_docx_name(docx_path, parsed)   # u zastavicama ime kao u out/
+        otpremnice = doc_otpremnice(index, parsed, out_name, flags)
         otpremnice_str = ", ".join(otpremnice)
         serial_records = []
         for otpremnica in otpremnice:
-            otpremnica_xlsx = find_otpremnica_xlsx(otpremnica)
-            if not otpremnica_xlsx:
-                flags.append([docx_path.name, otpremnica, "NEMA_XLSX_OTPREMNICE", "", "Nije pronađen XLSX za otpremnicu"])
+            recs, problem = serial_loader(otpremnica, serial_cache)
+            if problem:
+                flags.append([out_name, otpremnica, problem[0], "", problem[1]])
                 continue
-            try:
-                if otpremnica_xlsx not in serial_cache:
-                    serial_cache[otpremnica_xlsx] = read_otpremnica_serials(otpremnica_xlsx)
-                serial_records.extend(
-                    SerialRecord(r.opis, r.serial, r.source_file, r.sheet, r.row, False)
-                    for r in serial_cache[otpremnica_xlsx]
-                )
-            except Exception as exc:
-                flags.append([docx_path.name, otpremnica, "GREŠKA_XLSX_OTPREMNICE", "", str(exc)])
-                continue
+            serial_records.extend(
+                SerialRecord(r.opis, r.serial, r.source_file, r.sheet, r.row, False) for r in recs
+            )
 
-        if not serial_records:
-            flags.append([docx_path.name, otpremnice_str, "NEMA_SERIJSKIH_BROJEVA", "", "Nijedna otpremnica nije dala serijske brojeve"])
-            rejected_count += 1
-            continue
+        if otpremnice and not serial_records:
+            flags.append([out_name, otpremnice_str, "NEMA_SERIJSKIH_BROJEVA", "", "Nijedna otpremnica nije dala serijske brojeve"])
 
         try:
             document = Document(docx_path)
         except Exception as exc:
-            flags.append([docx_path.name, otpremnice_str, "GREŠKA_DOCX", "", str(exc)])
+            flags.append([out_name, otpremnice_str, "GREŠKA_DOCX", "", str(exc)])
             rejected_count += 1
             continue
 
         merged_count = merge_adjacent_tables_same_model(document, serial_records)
         if merged_count:
             flags.append([
-                docx_path.name, otpremnice_str, "SPOJENE_TABLICE", "",
+                out_name, otpremnice_str, "SPOJENE_TABLICE", "",
                 f"Spojeno {merged_count} susjednih tablica."
             ])
 
         equipment_tables = get_all_docx_equipment_tables(document)
         if not equipment_tables:
-            flags.append([docx_path.name, otpremnice_str, "NEMA_TABLICE", "", "DOCX nema tablicu s Model/Serijski broj"])
-            rejected_count += 1
-            continue
+            flags.append([out_name, otpremnice_str, "NEMA_TABLICE", "", "DOCX nema tablicu s Model/Serijski broj"])
 
         doc_matched = 0
         doc_entries = 0
@@ -1260,33 +1396,45 @@ def process_docx_files(index):
             doc_matched += matched_count
             doc_entries += entry_count
             for warning, serial, details in table_flags:
-                flags.append([docx_path.name, otpremnice_str, warning, serial, f"[tablica {t_idx}] {details}"])
+                flags.append([out_name, otpremnice_str, warning, serial, f"[tablica {t_idx}] {details}"])
+
+        for rec in serial_records:
+            if not rec.used:
+                flags.append([out_name, otpremnice_str, "NEISKORIŠTEN_SERIJSKI", rec.serial,
+                              f"{rec.opis} (nije upisan ni u jedan redak dokumenta)"])
 
         if doc_matched == 0:
             flags.append([
-                docx_path.name, otpremnice_str, "PRESKOČENO_BEZ_MATCHA", "",
-                f"Nema upisanih serijskih brojeva (redaka u ovom dokumentu: {doc_entries})"
+                out_name, otpremnice_str, "BEZ_IJEDNOG_SERIJSKOG", "",
+                f"NIJE spremljen u out/ - nijedan serijski nije upisan (redaka: {doc_entries})"
             ])
             skipped_count += 1
             continue
 
+        if date_text:
+            if fill_delivery_date(document, date_text):
+                flags.append([out_name, otpremnice_str, "DATUM_UPISAN", "", date_text])
+            else:
+                flags.append([out_name, otpremnice_str, "NEMA_DATUMA_U_DOKUMENTU", "",
+                              "Nije nađen paragraf 'Datum isporuke:'"])
+
         try:
             remove_empty_pages(document)
         except Exception as exc:
-            flags.append([docx_path.name, otpremnice_str, "UPOZORENJE_CLEANUP", "", f"Greška pri uklanjanju praznih stranica: {exc}"])
+            flags.append([out_name, otpremnice_str, "UPOZORENJE_CLEANUP", "", f"Greška pri uklanjanju praznih stranica: {exc}"])
 
         try:
             if ensure_signature_on_new_page(document):
-                flags.append([docx_path.name, otpremnice_str, "POTPISI_NOVA_STRANICA", "", "Tablica s potpisima prebačena na novu stranicu."])
+                flags.append([out_name, otpremnice_str, "POTPISI_NOVA_STRANICA", "", "Tablica s potpisima prebačena na novu stranicu."])
         except Exception as exc:
-            flags.append([docx_path.name, otpremnice_str, "UPOZORENJE_POTPISI", "", f"Greška pri prebacivanju potpisa na novu stranicu: {exc}"])
+            flags.append([out_name, otpremnice_str, "UPOZORENJE_POTPISI", "", f"Greška pri prebacivanju potpisa na novu stranicu: {exc}"])
 
-        output_path = unique_output_path(OUTPUT_DIR / docx_path.name)
+        output_path = unique_output_path(OUTPUT_DIR / output_docx_name(docx_path, parsed))
         try:
             document.save(output_path)
             processed_count += 1
         except Exception as exc:
-            flags.append([docx_path.name, otpremnice_str, "GREŠKA_SPRESMANJA_DOCX", "", str(exc)])
+            flags.append([out_name, otpremnice_str, "GREŠKA_SPRESMANJA_DOCX", "", str(exc)])
 
     return flags, processed_count, skipped_count, rejected_count, docx_files, total_entries, total_matched
 
@@ -1317,11 +1465,14 @@ def style_sheet(ws):
             cell.border = border
             cell.alignment = Alignment(vertical="top", wrap_text=True)
 
+    ok_fill = PatternFill(fill_type="solid", fgColor="E2EFDA")
     if warning_col:
         for row_num in range(2, ws.max_row + 1):
             warning = clean_display(ws.cell(row=row_num, column=warning_col).value)
-            if warning in {"NIJE_MATCHANO", "GREŠKA", "GREŠKA_XLSX_OTPREMNICE", "GREŠKA_DOCX", "GREŠKA_SPRESMANJA_DOCX"}:
+            if warning in ERROR_FLAGS:
                 fill = error_fill
+            elif warning in INFO_FLAGS:
+                fill = ok_fill
             elif warning:
                 fill = warn_fill
             else:
@@ -1351,12 +1502,37 @@ def append_sheet(wb, title, headers, rows):
     style_sheet(ws)
 
 
+ERROR_FLAGS = {
+    "NIJE_MATCHANO", "GREŠKA", "GREŠKA_XLSX_OTPREMNICE", "GREŠKA_DOCX",
+    "GREŠKA_SPRESMANJA_DOCX", "KRIVI_NAZIV_DATOTEKE", "NIJE_NAĐENO_U_EXCELU",
+    "NEMA_OTPREMNICE", "NEMA_XLSX_OTPREMNICE", "NEMA_TABLICE", "NEMA_SERIJSKIH_BROJEVA",
+    "NEMA_OTPREMNICE_U_SERIJSKIMA", "BEZ_IJEDNOG_SERIJSKOG", "NEMA_DATUMA_U_DOKUMENTU",
+}
+# informativno (zeleno), ne ide na list "Upozorenja"
+INFO_FLAGS = {"SPOJENO", "DATUM_UPISAN", "SPOJENE_TABLICE", "POTPISI_NOVA_STRANICA"}
+FLAG_LEGEND = [
+    ["SPOJENO", "Serijski upisan, naziv modela isti (ili isti bez razmaka/interpunkcije)"],
+    ["MATCH_BEZ_RAZMAKA", "Upisan; jedan naziv sadrzi drugi kad se maknu razmaci"],
+    ["MATCH_RIJEČIMA", "Upisan po zajednickim rijecima (slican naziv) - provjeriti"],
+    ["FUZZY_MATCH", "Upisan po slicnosti teksta (slab match) - obavezno provjeriti"],
+    ["RAZLIČIT_MODEL", "Upisan, ali se brojevi u nazivu modela ne poklapaju - vjerojatno krivo"],
+    ["BLIZAK_MATCH", "Upisan, ali postoji drugi gotovo jednako dobar kandidat"],
+    ["NIJE_MATCHANO", "Redak bez serijskog (upisano '/') - nema odgovarajuceg serijskog"],
+    ["NEISKORIŠTEN_SERIJSKI", "Serijski s otpremnice koji nije upisan nigdje u dokumentu"],
+    ["NEMA_OTPREMNICE_U_SERIJSKIMA", "Otpremnica iz excel.xlsx ne postoji u tablici serijskih"],
+    ["NIJE_NAĐENO_U_EXCELU", "ELO-ID iz imena dokumenta nema u excel.xlsx"],
+    ["BEZ_IJEDNOG_SERIJSKOG", "Nijedan serijski nije upisan - dokument NIJE spremljen u out/ (ostaje u in/ za idući đir)"],
+    ["ELO_BEZ_SLOVA", "ELO sa slovom (npr. 955a) nema u excelu; korišten ELO bez slova i sve njegove otpremnice"],
+    ["OTPREMNICA_BEZ_DOKUMENTA", "Otpremnica iz tablice serijskih koja nije završila ni u jednom dokumentu"],
+    ["DATUM_UPISAN", "Datum isporuke upisan na dno dokumenta"],
+]
+
+
 def write_flags_workbook(flags, docx_files, processed_count, skipped_count, rejected_count, total_entries, total_matched):
-    errors = sum(1 for row in flags if row[2] in {
-        "NIJE_MATCHANO", "GREŠKA", "GREŠKA_XLSX_OTPREMNICE", "GREŠKA_DOCX",
-        "GREŠKA_SPRESMANJA_DOCX", "KRIVI_NAZIV_DATOTEKE", "NIJE_NAĐENO_U_EXCELU",
-        "NEMA_OTPREMNICE", "NEMA_XLSX_OTPREMNICE", "NEMA_TABLICE", "NEMA_SERIJSKIH_BROJEVA",
-    })
+    errors = sum(1 for row in flags if row[2] in ERROR_FLAGS)
+    counts = defaultdict(int)
+    for row in flags:
+        counts[row[2]] += 1
 
     wb = Workbook()
     wb.remove(wb.active)
@@ -1364,17 +1540,18 @@ def write_flags_workbook(flags, docx_files, processed_count, skipped_count, reje
     append_sheet(wb, "Sažetak", ["Stavka", "Vrijednost"], [
         ["Pronađeno DOCX datoteka", len(docx_files)],
         ["Spremljeno u out/", processed_count],
-        ["Preskočeno (bez matcha)", skipped_count],
-        ["Odbačeno (ostale greške)", rejected_count],
+        ["Nije spremljeno (bez ijednog serijskog)", skipped_count],
+        ["Nije moguće otvoriti/spremiti", rejected_count],
         ["Pronađeno redaka/opreme", total_entries],
         ["Matchano redaka/opreme", total_matched],
         ["Grešaka / nematchanih", errors],
-        ["Upozorenja ukupno", len(flags)],
-    ])
+        ["", ""],
+    ] + [[f"Zastavica: {k}", v] for k, v in sorted(counts.items())])
 
-    append_sheet(wb, "Upozorenja", [
-        "Naziv datoteke", "Otpremnica", "Upozorenje", "Serijski broj", "Detalji",
-    ], flags)
+    headers = ["Naziv datoteke", "Otpremnica", "Upozorenje", "Serijski broj", "Detalji"]
+    append_sheet(wb, "Upozorenja", headers, [r for r in flags if r[2] not in INFO_FLAGS])
+    append_sheet(wb, "Svi redci", headers, flags)
+    append_sheet(wb, "Legenda", ["Zastavica", "Značenje"], FLAG_LEGEND)
 
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
     wb.save(OUTPUT_FLAGS_EXCEL)
@@ -1384,11 +1561,20 @@ def write_flags_workbook(flags, docx_files, processed_count, skipped_count, reje
 # MAIN
 # ============================================================
 
+def parse_args():
+    import argparse
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--datum", default="", help='Datum isporuke za upis na dno dokumenta, npr. "14. 12. 2026." (prazno = ne upisuje se)')
+    return ap.parse_args()
+
+
 def main():
+    args = parse_args()
     try:
         main_records = read_main_excel_records()
         index = build_main_index(main_records)
-        flags, processed_count, skipped_count, rejected_count, docx_files, total_entries, total_matched = process_docx_files(index)
+        flags, processed_count, skipped_count, rejected_count, docx_files, total_entries, total_matched = process_docx_files(
+            index, date_text=args.datum)
 
         write_flags_workbook(
             flags=flags,
@@ -1403,8 +1589,8 @@ def main():
         print(f"Main Excel records read: {len(main_records)}")
         print(f"DOCX files found: {len(docx_files)}")
         print(f"DOCX files saved to out/: {processed_count}")
-        print(f"DOCX files skipped (no match): {skipped_count}")
-        print(f"DOCX files rejected (other errors): {rejected_count}")
+        print(f"DOCX files without any serial: {skipped_count}")
+        print(f"DOCX files failed to open: {rejected_count}")
         print(f"Entries found: {total_entries}")
         print(f"Entries matched: {total_matched}")
         print(f"Flags workbook saved to: {OUTPUT_FLAGS_EXCEL}")

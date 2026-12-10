@@ -14,6 +14,8 @@ pa radi i za mape koje su "Shared with me" i ne vide se na G:\\ disku.
   python SORT_files.py --copy [id]    -> bez uploada: vec postojece na Driveu -> sortiranje_pdf/modified/
                                         (bez strukture), nove -> sortiranje_pdf/new/ (sa strukturom)
   python SORT_files.py --push --copy [id] -> oboje
+  python SORT_files.py --push --copy [id] --target "Studeni 2026"
+                                     -> ucita u Skenirani dokumenti/Studeni 2026/<ELO|ELU>/<G1|G2>/<model>/
   python SORT_files.py --export <id>  -> PDF-ovi batcha u sortiranje_pdf/export_<id>/ (lokalno, inace s Drivea)
   python SORT_files.py --delete <id>  -> obrise lokalne datoteke batcha i batch iz baze (Drive se ne dira)
   python SORT_files.py --redo <id>    -> --delete pa ponovno sortiranje u isti batch ID
@@ -30,6 +32,7 @@ from pathlib import Path
 import difflib
 import pandas as pd
 
+from google.auth.exceptions import RefreshError
 from google.auth.transport.requests import Request
 from google.oauth2.credentials import Credentials
 from google_auth_oauthlib.flow import InstalledAppFlow
@@ -41,7 +44,7 @@ OUTPUT_BASE = "sortiranje_pdf"
 
 # Google Drive
 CREDENTIALS_FILE = "credentials.json"
-TOKEN_FILE = "token.json"
+TOKEN_FILE = os.environ.get("DRIVE_TOKEN", "token.json")   # drugi racun: set DRIVE_TOKEN=token_toni.json
 SCOPES = ["https://www.googleapis.com/auth/drive"]
 DRIVE_ROOT_NAME = "Skenirani dokumenti"
 DRIVE_ROOT_ID = None   # ako ima vise mapa s istim imenom, upisi ID ovdje
@@ -54,14 +57,32 @@ SHEETS_ELU = {
     2: "G2_ plan usluga",
 }
 
-# Excel for ELO
-EXCEL_ELO = "data/CARNET_G1_G2_plan aneks_v0.10.xlsx"
-SHEETS_ELO = {
-    1: "G1_ planiranje",
-    2: "G2_ planiranje",
-}
+# ELU - vise izvora, prvi ima prednost (0-based: EL, ID, TIP). v0.14 ima stupac ShP (C) ispred ELU (D).
+ELU_SOURCES = [
+    ("data/CARNET_G1_G2_plan usluga_v0.15.xlsx", {1: "G1_ plan usluga", 2: "G2_ plan usluga"}, 3, 4, 6),
+    ("data/CARNET_G1_G2_plan usluga_v0.13.xlsx", {1: "G1_ plan usluga", 2: "G2_ plan usluga"}, 2, 3, 5),
+]
 
-# Column indices (0-based)
+# Excel for ELO - vise izvora (plan + aneks), svaki sa svojim stupcima (0-based: EL, ID, TIP)
+ELO_SOURCES = [
+    ("data/CARNET_G1_G2_plan_v0.36.xlsx",     {1: "G1_ planiranje", 2: "G2_ planiranje"}, 3, 4, 7),
+    ("data/CARNET_G1_G2_plan aneks_v0.12.xlsx", {1: "G1_ planiranje", 2: "G2_ planiranje"}, 2, 3, 6),
+]
+
+# ANEKS UGOVORA: ELO/ELU s brojem >= ANEKS_MIN idu u Skenirani dokumenti/<ANEKS_DRIVE_FOLDER>/
+#   ELO -> ELO/G1|G2/            (ravno, bez mapa modela)
+#   ELU -> ELU/G1|G2/<mapa modela> (samo mape iz ANEKS_ELU_FOLDERS, tip iz ELU_ANEKS_SOURCES)
+# Lokalno: sortiranje_pdf/ANEKS/ELO/G1/ime.pdf  i  sortiranje_pdf/ANEKS/ELU/G1/<mapa>/ime.pdf
+# Aneks se uvijek pusha u ANEKS_DRIVE_FOLDER (--target vrijedi samo za osnovni ugovor).
+ANEKS_MIN = 800
+ANEKS_DRIVE_FOLDER = "Aneks ugovora 1"
+ANEKS_LOCAL = "ANEKS"
+ELU_ANEKS_SOURCES = [
+    ("data/CARNET_G1_G2_plan usluga aneks_v0.2.xlsx", {1: "G1_ planiranje", 2: "G2_ planiranje"}, 2, 3, 6),
+]
+ANEKS_ELU_FOLDERS = {1: ("15.1 ", "16.1 ", "17.1 "), 2: ("7.1 ", "10.1 ")}   # pocetak imena ELU mapa modela
+
+# Column indices (0-based) - ELU tablica
 COL_EL  = 2
 COL_ID  = 3
 COL_TIP = 5
@@ -84,9 +105,14 @@ def drive_service():
     if os.path.exists(TOKEN_FILE):
         creds = Credentials.from_authorized_user_file(TOKEN_FILE, SCOPES)
     if not creds or not creds.valid:
+        refreshed = False
         if creds and creds.expired and creds.refresh_token:
-            creds.refresh(Request())
-        else:
+            try:
+                creds.refresh(Request())
+                refreshed = True
+            except RefreshError:
+                print("Token je istekao ili opozvan - otvaram Google prijavu u pregledniku...")
+        if not refreshed:
             creds = InstalledAppFlow.from_client_secrets_file(CREDENTIALS_FILE, SCOPES).run_local_server(port=0)
         with open(TOKEN_FILE, "w") as f:
             f.write(creds.to_json())
@@ -180,9 +206,9 @@ def normalize_name(name):
 def parse_pdf_filename(filename):
     patterns = [
         re.compile(r'^(ELU)\s+G([12])\s+([0-9]+[a-z]?)\s*-\s*([0-9]+)(?:_(?:evidencija|edukacija))\.pdf$', re.IGNORECASE),
-        re.compile(r'^(ELO)\s+G([12])\s+([0-9]+[a-z]?)\s*-\s*([0-9]+)(?:_(?:evidencija|edukacija))\.pdf$', re.IGNORECASE),
-        re.compile(r'^G([12])\s+ELO\s+([0-9]+[a-z]?)\s*-\s*([0-9]+)(?:_(?:evidencija|edukacija))\.pdf$', re.IGNORECASE),
-        re.compile(r'^G([12])\s+ELU\s+([0-9]+[a-z]?)\s*-\s*([0-9]+)(?:_(?:evidencija|edukacija))?\.pdf$', re.IGNORECASE),
+        re.compile(r'^(ELO)\s+G([12])\s+([0-9]+[a-z]?)\s*-\s*([0-9]+)(?:_(?:evidencija|edukacija))?\.pdf$', re.IGNORECASE),
+        re.compile(r'^G([12])\s+ELO\s+([0-9]+[a-z]?)\s*-\s*([0-9]+)(?:_(?:evidencija|edukacija))?(?:_\d+)?\.pdf$', re.IGNORECASE),
+        re.compile(r'^G([12])\s+ELU\s+([0-9]+[a-z]?)\s*-\s*([0-9]+)(?:_(?:evidencija|edukacija))?(?:_\d+)?\.pdf$', re.IGNORECASE),
     ]
     for pat in patterns:
         m = pat.match(filename)
@@ -201,7 +227,11 @@ def parse_pdf_filename(filename):
             return ptype, int(group), normalize_el(el), normalize_id(id_val)
     return None
 
-def load_tip_lookup(excel_path, sheets_map):
+def load_tip_lookup(excel_path, sheets_map, col_el=None, col_id=None, col_tip=None, multi=None):
+    """{(grupa, el, id): tip}. multi (dict) skuplja kljuceve s vise razlicitih tipova (jedan ELO, vise opreme)."""
+    COL_EL = col_el if col_el is not None else globals()["COL_EL"]
+    COL_ID = col_id if col_id is not None else globals()["COL_ID"]
+    COL_TIP = col_tip if col_tip is not None else globals()["COL_TIP"]
     lookup = {}
     for group, sheet_name in sheets_map.items():
         try:
@@ -220,8 +250,22 @@ def load_tip_lookup(excel_path, sheets_map):
             el_list = [el.strip() for el in re.split(r'[\n\r]+', el_raw) if el.strip()]
             for el in el_list:
                 key = (group, normalize_el(el), normalize_id(id_raw))
-                lookup[key] = tip_raw.strip()
+                if multi is not None and key in lookup and lookup[key] != tip_raw.strip():
+                    multi.setdefault(key, {lookup[key]}).add(tip_raw.strip())
+                lookup.setdefault(key, tip_raw.strip())      # prvi redak iz tablice vrijedi
     return lookup
+
+def is_aneks(ptype, el):
+    """ELO/ELU s brojem EL >= ANEKS_MIN (npr. '856', '133d' -> 133) pripada aneksu ugovora."""
+    if ANEKS_MIN is None or ptype not in ("ELO", "ELU"):
+        return False
+    m = re.match(r"(\d+)", str(el))
+    return bool(m) and int(m.group(1)) >= ANEKS_MIN
+
+
+def is_aneks_rel(rel):
+    return rel.startswith(ANEKS_LOCAL + "/")
+
 
 def find_target_folder(tip, folders):
     """Vraca ime mape modela (s Drivea) koja odgovara tipu, ili None."""
@@ -302,7 +346,7 @@ def files_of(batches):
 def warn_untracked(db):
     base = Path(OUTPUT_BASE)
     tracked = set(files_of(db["batches"]))
-    untracked = [p.relative_to(base).as_posix() for t in ("ELO", "ELU") if (base / t).is_dir()
+    untracked = [p.relative_to(base).as_posix() for t in ("ELO", "ELU", ANEKS_LOCAL) if (base / t).is_dir()
                  for p in sorted((base / t).rglob("*.pdf"))
                  if p.relative_to(base).as_posix() not in tracked]
     if untracked:
@@ -314,27 +358,82 @@ def warn_untracked(db):
 
 
 def split_rel(rel):
-    """'ELO/G1/model/ime.pdf' -> ('ELO', 1, 'model', 'ime.pdf') ili None."""
+    """'ELO/G1/model/ime.pdf' -> ('ELO', 1, 'model', 'ime.pdf') ili None.
+    Aneks: 'ANEKS/ELO/G1/ime.pdf' -> ('ELO', 1, None, 'ime.pdf'); 'ANEKS/ELU/G1/model/ime.pdf' -> ('ELU', 1, 'model', ...)."""
     parts = rel.split("/")
+    if parts and parts[0] == ANEKS_LOCAL:
+        if len(parts) == 4 and parts[1] == "ELO" and re.fullmatch(r"G[12]", parts[2]):
+            return "ELO", int(parts[2][1]), None, parts[3]
+        if len(parts) == 5 and parts[1] == "ELU" and re.fullmatch(r"G[12]", parts[2]):
+            return "ELU", int(parts[2][1]), parts[3], parts[4]
+        return None
     if len(parts) != 4 or parts[0] not in ("ELO", "ELU") or not re.fullmatch(r"G[12]", parts[1]):
         return None
     return parts[0], int(parts[1][1]), parts[2], parts[3]
 
 
+ARCHIVE_DIRS = ("ELUS", "ELOS")   # lokalne arhive ranije sortiranih mapa (npr. ELUS/ELU3/G1/<model>/...)
+
+
+def local_path(rel):
+    """Lokalna datoteka za putanju iz baze ('ELU/G1/<model>/ime.pdf'). Ako je mapa ELU/ELO premjestena
+    u arhivu (npr. sortiranje_pdf/ELUS/ELU3/G1/<model>/ime.pdf), nade je ondje (najnovija po izmjeni)."""
+    base = Path(OUTPUT_BASE)
+    p = base / rel
+    if p.is_file():
+        return p
+    sp = split_rel(rel)
+    if not sp:
+        return p
+    _, group, model, name = sp
+    if model is None or is_aneks_rel(rel):
+        return p
+    hits = [c for a in ARCHIVE_DIRS if (base / a).is_dir()
+            for c in (base / a).glob(f"*/G{group}/{glob_escape(model)}/{glob_escape(name)}") if c.is_file()]
+    return max(hits, key=lambda c: c.stat().st_mtime) if hits else p
+
+
+def glob_escape(s):
+    return re.sub(r"([\[\]*?])", r"[\1]", s)
+
+
 def find_on_drive(svc, model_folders, rel):
     """(folder_id, [postojece datoteke istog imena]) ili (None, [])."""
     ptype, group, model, name = split_rel(rel)
+    if model is None:
+        return None, []
     folder_id = (model_folders.get((ptype, group)) or {}).get(model)
     if not folder_id:
         return None, []
     return folder_id, _list(svc, f"'{folder_id}' in parents and name = '{_esc(name)}' and trashed = false")
 
 
+def ensure_folder_path(svc, parent_id, parts, cache):
+    """Vrati ID mape parent/parts[0]/parts[1]/...; mape koje ne postoje kreira."""
+    fid = parent_id
+    for part in parts:
+        key = (fid, part)
+        if key not in cache:
+            hits = _list(svc, f"'{fid}' in parents and name = '{_esc(part)}' "
+                              f"and mimeType = '{FOLDER_MIME}' and trashed = false")
+            if hits:
+                cache[key] = hits[0]["id"]
+            else:
+                cache[key] = svc.files().create(body={"name": part, "mimeType": FOLDER_MIME, "parents": [fid]},
+                                                fields="id", supportsAllDrives=True).execute()["id"]
+                print(f"  kreirana mapa: {part}")
+        fid = cache[key]
+    return fid
+
+
 # ---------- Push / copy ----------
-def push_to_drive(svc, model_folders, db, batch_id=None, upload=True, copy=False):
+def push_to_drive(svc, model_folders, db, batch_id=None, upload=True, copy=False, target=None, only=None):
     """Obradi datoteke odabranog batcha (ili svih batcheva).
     upload: ucitava u istu mapu na Driveu; ako datoteka s istim imenom vec postoji,
             ucita novu verziju preko nje.
+    target: ime mape unutar DRIVE_ROOT_NAME (npr. "Studeni 2026"); tada se ucitava u
+            target/<ELO|ELU>/G<n>/<mapa modela>/ (mape se kreiraju), a glavne mape modela se ne diraju.
+            "Vec bilo na Driveu" = postoji u glavnoj mapi modela ili u target mapi.
     copy:   vec postojece kopira u OUTPUT_BASE/modified/ (bez strukture),
             nove u OUTPUT_BASE/new/<ELO|ELU>/G<n>/<mapa modela>/. Postojece se prepisuju."""
     from googleapiclient.http import MediaFileUpload
@@ -345,11 +444,35 @@ def push_to_drive(svc, model_folders, db, batch_id=None, upload=True, copy=False
         sys.exit("Nema nijednog batcha u bazi - prvo pokreni sortiranje.")
     print(f"Obradujem batch(eve): {[b['id'] for b in batches]}")
 
+    target_id, folder_cache = None, {}
+    if target:
+        top = drive_subfolders(svc, find_drive_root(svc))
+        target_id = top.get(target)
+        if not target_id:
+            sys.exit(f"Mapa '{target}' ne postoji u '{DRIVE_ROOT_NAME}' na Driveu. Postojece: {sorted(top)}")
+        print(f"Cilj: {DRIVE_ROOT_NAME}/{target}/<ELO|ELU>/<G1|G2>/<mapa modela>/")
+
+    aneks_id = None
+    if any(is_aneks_rel(r) for r in files_of(batches)):
+        top_all = drive_subfolders(svc, find_drive_root(svc))
+        aneks_id = top_all.get(ANEKS_DRIVE_FOLDER)
+        if not aneks_id and upload:
+            aneks_id = ensure_folder_path(svc, find_drive_root(svc), [ANEKS_DRIVE_FOLDER], folder_cache)
+        print(f"Aneks: {DRIVE_ROOT_NAME}/{ANEKS_DRIVE_FOLDER}/<ELO|ELU>/<G1|G2>/...")
+
     stats = {'new': 0, 'existing': 0, 'skipped': 0, 'failed': 0}
     new_files, existing_files, problems = [], [], []
 
-    for rel in files_of(batches):
-        pdf = base / rel
+    rels = files_of(batches)
+    if only:
+        wanted = {o.strip().lower() for o in only}
+        rels = [r for r in rels if r.rsplit("/", 1)[-1].lower() in wanted]
+        missing = wanted - {r.rsplit("/", 1)[-1].lower() for r in rels}
+        if missing:
+            print(f"UPOZORENJE: --only datoteke nisu u odabranom batchu: {sorted(missing)}")
+        print(f"--only: obradujem {len(rels)} datoteka")
+    for rel in rels:
+        pdf = local_path(rel)
         sp = split_rel(rel)
         if not sp:
             problems.append(f"Kriva putanja u bazi (ocekujem ELO|ELU/G1|G2/<model>/datoteka.pdf): {rel}")
@@ -371,22 +494,42 @@ def push_to_drive(svc, model_folders, db, batch_id=None, upload=True, copy=False
             stats['skipped'] += 1
             continue
 
+        aneks = is_aneks_rel(rel)
         folder_id, existing = find_on_drive(svc, model_folders, rel)
-        if not folder_id:
+        if not folder_id and not aneks:
             problems.append(f"Mapa modela ne postoji na Driveu ({ptype}/G{group}): '{model}' -> {name}")
             stats['skipped'] += 1
             continue
-        if len(existing) > 1:
-            problems.append(f"Na Driveu postoji {len(existing)} datoteka istog imena, azuriram prvu: {rel}")
+        upload_folder, to_update = folder_id, existing
+        dest_root, dest_parts = None, None
+        if aneks:
+            dest_root, dest_parts = aneks_id, [ptype, f"G{group}"] + ([model] if model else [])
+        elif target_id:
+            dest_root, dest_parts = target_id, [ptype, f"G{group}", model]
+        if dest_root or aneks:
+            try:
+                upload_folder = ensure_folder_path(svc, dest_root, dest_parts, folder_cache) \
+                    if upload and dest_root else None
+            except Exception as e:
+                stats['failed'] += 1
+                problems.append(f"Ne mogu kreirati mapu {dest_parts} za {rel} ({e})")
+                continue
+            in_target = []
+            if upload_folder:
+                in_target = _list(svc, f"'{upload_folder}' in parents and name = '{_esc(name)}' and trashed = false")
+            to_update = in_target
+            existing = existing or in_target
+        if len(to_update) > 1:
+            problems.append(f"Na Driveu postoji {len(to_update)} datoteka istog imena, azuriram prvu: {rel}")
 
         try:
             if upload:
                 media = MediaFileUpload(str(pdf), mimetype="application/pdf")
-                if existing:
-                    svc.files().update(fileId=existing[0]["id"], media_body=media,
+                if to_update:
+                    svc.files().update(fileId=to_update[0]["id"], media_body=media,
                                        supportsAllDrives=True).execute()
                 else:
-                    svc.files().create(body={"name": name, "parents": [folder_id]}, media_body=media,
+                    svc.files().create(body={"name": name, "parents": [upload_folder]}, media_body=media,
                                        fields="id", supportsAllDrives=True).execute()
         except Exception as e:
             stats['failed'] += 1
@@ -405,7 +548,7 @@ def push_to_drive(svc, model_folders, db, batch_id=None, upload=True, copy=False
             new_files.append(rel)
             print(f"{'Ucitano' if upload else 'Novo'}: {rel}")
             if copy:
-                dst = base / NEW_DIR / ptype / f"G{group}" / model
+                dst = base / NEW_DIR / Path(rel).parent
                 dst.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(pdf, dst / name)
 
@@ -455,7 +598,7 @@ def export_batch(db, batch_id, get_svc):
             continue
         dst = out / rel
         dst.parent.mkdir(parents=True, exist_ok=True)
-        src = base / rel
+        src = local_path(rel)
         if src.is_file():
             shutil.copy2(src, dst)
             ok_local += 1
@@ -539,11 +682,31 @@ def sort_pdfs(model_folders, db, batch_id=None):
         sys.exit(f"Error: PDF input directory '{pdf_dir}' not found.")
 
     print("Loading ELU tips...")
-    elu_tip = load_tip_lookup(EXCEL_ELU, SHEETS_ELU)
-    print(f"  {len(elu_tip)} entries.")
+    elu_tip = {}
+    for path, sheets, c_el, c_id, c_tip in ELU_SOURCES:
+        if not Path(path).exists():
+            print(f"  (nema {path}, preskacem)")
+            continue
+        part = load_tip_lookup(path, sheets, c_el, c_id, c_tip)
+        print(f"  {path}: {len(part)} entries")
+        for k, v in part.items():
+            elu_tip.setdefault(k, v)
+    print(f"  ukupno {len(elu_tip)} ELU entries.")
     print("Loading ELO tips...")
-    elo_tip = load_tip_lookup(EXCEL_ELO, SHEETS_ELO)
-    print(f"  {len(elo_tip)} entries.")
+    elo_tip, elo_multi = {}, {}
+    for path, sheets, c_el, c_id, c_tip in ELO_SOURCES:
+        part = load_tip_lookup(path, sheets, c_el, c_id, c_tip, multi=elo_multi)
+        print(f"  {path}: {len(part)} entries")
+        for k, v in part.items():
+            elo_tip.setdefault(k, v)
+    print(f"  ukupno {len(elo_tip)} ELO entries.")
+    print("Loading ELU aneks tips...")
+    elu_aneks_tip = {}
+    for path, sheets, c_el, c_id, c_tip in ELU_ANEKS_SOURCES:
+        part = load_tip_lookup(path, sheets, c_el, c_id, c_tip)
+        print(f"  {path}: {len(part)} entries")
+        for k, v in part.items():
+            elu_aneks_tip.setdefault(k, v)
 
     if RECURSIVE_SEARCH:
         pdf_files = sorted(pdf_dir.rglob("*.pdf"))
@@ -566,26 +729,48 @@ def sort_pdfs(model_folders, db, batch_id=None):
             stats['invalid'] += 1
             continue
         ptype, group, el, id_val = parsed
+        key = (group, el, id_val)
 
-        tip = (elu_tip if ptype == 'ELU' else elo_tip).get((group, el, id_val))
-        if not tip:
-            unmatched.append(f"No tip for {ptype} G{group} EL={el} ID={id_val} in {pdf_path.name}")
-            stats['no_tip'] += 1
-            continue
+        if is_aneks(ptype, el) and ptype == 'ELO':
+            # aneks ELO: ravno u ANEKS/ELO/G<n>/ (bez mape modela)
+            if key not in elo_tip:
+                unmatched.append(f"ANEKS ELO nije u tablici (sortirano svejedno): {pdf_path.name}")
+            local = output_base / ANEKS_LOCAL / "ELO" / f"G{group}"
+        elif is_aneks(ptype, el) and ptype == 'ELU':
+            tip = elu_aneks_tip.get(key)
+            if not tip:
+                unmatched.append(f"No tip for ANEKS ELU G{group} EL={el} ID={id_val} in {pdf_path.name}")
+                stats['no_tip'] += 1
+                continue
+            allowed = [f for f in (model_folders.get(('ELU', group)) or {})
+                       if f.startswith(ANEKS_ELU_FOLDERS.get(group, ()))]
+            target = find_target_folder(tip, allowed)
+            if not target:
+                unmatched.append(f"No ANEKS ELU folder for tip '{tip}' ({pdf_path.name})")
+                stats['no_folder'] += 1
+                continue
+            local = output_base / ANEKS_LOCAL / "ELU" / f"G{group}" / target
+        else:
+            tip = (elu_tip if ptype == 'ELU' else elo_tip).get(key)
+            if not tip:
+                unmatched.append(f"No tip for {ptype} G{group} EL={el} ID={id_val} in {pdf_path.name}")
+                stats['no_tip'] += 1
+                continue
+            if ptype == 'ELO' and key in elo_multi:
+                unmatched.append(f"VISE TIPOVA ({pdf_path.name}): {sorted(elo_multi[key])} "
+                                 f"-> sortirano po prvom: '{tip}' - provjeri mapu")
+            folders = model_folders.get((ptype, group))
+            if folders is None:
+                unmatched.append(f"Drive folder not found: {ptype} G{group}")
+                stats['no_folder'] += 1
+                continue
+            target = find_target_folder(tip, folders)
+            if not target:
+                unmatched.append(f"No matching folder for tip '{tip}' ({ptype} {pdf_path.name})")
+                stats['no_folder'] += 1
+                continue
+            local = output_base / ptype / f"G{group}" / target
 
-        folders = model_folders.get((ptype, group))
-        if folders is None:
-            unmatched.append(f"Drive folder not found: {ptype} G{group}")
-            stats['no_folder'] += 1
-            continue
-
-        target = find_target_folder(tip, folders)
-        if not target:
-            unmatched.append(f"No matching folder for tip '{tip}' ({ptype} {pdf_path.name})")
-            stats['no_folder'] += 1
-            continue
-
-        local = output_base / ptype / f"G{group}" / target
         local.mkdir(parents=True, exist_ok=True)
         dst = local / pdf_path.name
         if dst.exists():
@@ -627,6 +812,10 @@ def sort_pdfs(model_folders, db, batch_id=None):
 def main():
     ap = argparse.ArgumentParser(description="Sortiranje ELO/ELU PDF-ova i push na Google Drive.")
     ap.add_argument("--push", action="store_true", help="ucitaj batch (ili sve) na Drive")
+    ap.add_argument("--only", nargs="+", metavar="DATOTEKA",
+                    help="uz --push/--copy: obradi samo ove datoteke iz batcha (ime .pdf)")
+    ap.add_argument("--target", metavar="MAPA",
+                    help=f"ucitaj u {DRIVE_ROOT_NAME}/MAPA/<ELO|ELU>/<G1|G2>/<model>/ umjesto u glavne mape modela")
     ap.add_argument("--copy", action="store_true", help="kopiraj batch (ili sve) u new/ i modified/")
     ap.add_argument("batch", nargs="?", type=int, help="ID batcha za --push/--copy (bez broja: svi)")
     ap.add_argument("--export", type=int, metavar="BATCH", help="izvezi PDF-ove batcha u sortiranje_pdf/export_<id>/")
@@ -666,7 +855,7 @@ def main():
 
     if args.push or args.copy:
         svc, mf = connect()
-        push_to_drive(svc, mf, db, args.batch, upload=args.push, copy=args.copy)
+        push_to_drive(svc, mf, db, args.batch, upload=args.push, copy=args.copy, target=args.target, only=args.only)
         return
 
     _, mf = connect()
